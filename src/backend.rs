@@ -5052,6 +5052,7 @@ impl Worker {
             // A local file's own words go first, then Spotify's: they
             // follow the recording exactly. Everything else, a signed-out
             // session included, falls back to LRCLIB.
+            let local = request.local_file.is_some();
             let own = match request.local_file {
                 Some(file) => tokio::task::spawn_blocking(move || crate::local_tags::lyrics(&file))
                     .await
@@ -5064,6 +5065,27 @@ impl Worker {
                 None => spotify_lyrics(engine, &request.uri, &cache_dir).await,
             };
             let result = match exact {
+                Some(mut found) if found.synced && !local => {
+                    // Spotify times lines only. Show those at once, and add
+                    // LRCLIB's times for their words when it has them.
+                    let _ = events.send(Event::Lyrics {
+                        uri: request.uri.clone(),
+                        result: Ok(Some(found.clone())),
+                    });
+                    waker.wake();
+                    let Ok(http) = http else {
+                        return;
+                    };
+                    match crate::lyrics::fetch(&http, &cache_dir, &request.query).await {
+                        Ok(Some(other)) => found.time_words(&other),
+                        Ok(None) => {}
+                        Err(error) => log::debug!("no word times: {error:#}"),
+                    }
+                    if !found.by_word() {
+                        return;
+                    }
+                    Ok(Some(found))
+                }
                 Some(found) => Ok(Some(found)),
                 None => match http {
                     Ok(http) => crate::lyrics::fetch(&http, &cache_dir, &request.query)

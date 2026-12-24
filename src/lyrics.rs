@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 const API: &str = "https://lrclib.net/api";
+/// How far apart two transcriptions may start a line and still mean the same
+/// moment of the same recording.
+const WORD_DRIFT_MS: u32 = 1_500;
+/// How long a word is sung when nothing says when it ends.
+const LAST_WORD_MS: u32 = 800;
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A cached "Spotify has none" is good for this long: it may be wrong, and
@@ -49,6 +54,63 @@ pub struct Line {
     /// When the line starts; `None` in lyrics that carry no timing.
     pub at_ms: Option<u32>,
     pub text: String,
+    /// When each word is sung, where somebody timed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Word {
+    /// Where the word starts in its line's text, in bytes.
+    pub start: usize,
+    pub at_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u32>,
+}
+
+/// How far into a line the singer is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sung {
+    /// The word being sung, in bytes of the line's text. All before it has
+    /// been sung, and nothing after it.
+    pub word: std::ops::Range<usize>,
+    /// How much of that word has been sung, 0 to 1.
+    pub part: f32,
+    /// How long until this changes; zero while a word is being sung.
+    pub next_ms: Option<u32>,
+}
+
+impl Line {
+    /// Where in the line the song is, if its words are timed.
+    pub fn sung(&self, position_ms: u32) -> Option<Sung> {
+        let first = self.words.first()?;
+        let started = self.words.partition_point(|word| word.at_ms <= position_ms);
+        let Some(current) = started.checked_sub(1) else {
+            return Some(Sung {
+                word: 0..0,
+                part: 0.0,
+                next_ms: Some(first.at_ms - position_ms),
+            });
+        };
+        let word = &self.words[current];
+        let next = self.words.get(started);
+        let mut end = word.end_ms.unwrap_or(word.at_ms + LAST_WORD_MS);
+        if let Some(next) = next {
+            end = end.min(next.at_ms);
+        }
+        let length = end.saturating_sub(word.at_ms).max(1);
+        let part = ((position_ms - word.at_ms) as f32 / length as f32).min(1.0);
+        let next_ms = if part < 1.0 {
+            Some(0)
+        } else {
+            next.map(|next| next.at_ms - position_ms)
+        };
+        Some(Sung {
+            word: word.start..next.map_or(self.text.len(), |next| next.start),
+            part,
+            next_ms,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +134,66 @@ impl Lyrics {
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
     }
+
+    /// Whether any line knows when its words are sung.
+    pub fn by_word(&self) -> bool {
+        self.lines.iter().any(|line| !line.words.is_empty())
+    }
+
+    /// Takes the word times of `other`, another transcription of the song,
+    /// for each line whose words it sings at the same moment. Lines may break
+    /// elsewhere there, and one timed to another recording matches nothing.
+    pub fn time_words(&mut self, other: &Lyrics) {
+        let sung: Vec<(String, &Word)> = other
+            .lines
+            .iter()
+            .flat_map(|line| {
+                tokens(&line.text).filter_map(|(range, word)| {
+                    let timed = line.words.iter().find(|w| range.contains(&w.start))?;
+                    Some((word, timed))
+                })
+            })
+            .collect();
+        for line in &mut self.lines {
+            let Some(at_ms) = line.at_ms.filter(|_| line.words.is_empty()) else {
+                continue;
+            };
+            let wanted: Vec<_> = tokens(&line.text).collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let found = sung
+                .windows(wanted.len())
+                .filter(|window| {
+                    window[0].1.at_ms.abs_diff(at_ms) <= WORD_DRIFT_MS
+                        && window
+                            .iter()
+                            .zip(&wanted)
+                            .all(|((sung, _), (_, wanted))| sung == wanted)
+                })
+                .min_by_key(|window| window[0].1.at_ms.abs_diff(at_ms));
+            if let Some(window) = found {
+                line.words = window
+                    .iter()
+                    .zip(&wanted)
+                    .map(|((_, word), (range, _))| Word {
+                        start: range.start,
+                        ..(*word).clone()
+                    })
+                    .collect();
+            }
+        }
+    }
+}
+
+/// The words of `text` and where they stand, as a search compares them.
+/// Lone punctuation is no word.
+fn tokens(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, String)> + '_ {
+    text.split_whitespace().filter_map(move |word| {
+        let start = word.as_ptr() as usize - text.as_ptr() as usize;
+        let plain = normalize(word);
+        (!plain.trim().is_empty()).then(|| (start..start + word.len(), plain))
+    })
 }
 
 /// Parses Spotify's `color-lyrics` response.
@@ -99,6 +221,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
             Some(Line {
                 at_ms,
                 text: text.to_string(),
+                ..Line::default()
             })
         })
         .collect();
@@ -330,6 +453,9 @@ struct Record {
     instrumental: bool,
     synced_lyrics: Option<String>,
     plain_lyrics: Option<String>,
+    has_word_sync: bool,
+    /// The same words with the time of each, as YAML.
+    lyricsfile: Option<String>,
 }
 
 impl Record {
@@ -352,6 +478,18 @@ impl Record {
                 ..Lyrics::default()
             });
         }
+        if let Some(lines) = self
+            .lyricsfile
+            .as_deref()
+            .filter(|_| self.has_word_sync)
+            .and_then(parse_lyricsfile)
+        {
+            return Some(Lyrics {
+                lines,
+                synced: true,
+                instrumental: false,
+            });
+        }
         if let Some(synced) = self.synced() {
             let lines = parse_lrc(synced);
             if !lines.is_empty() {
@@ -369,6 +507,7 @@ impl Record {
                 .map(|line| Line {
                     at_ms: None,
                     text: line.trim_end().to_string(),
+                    ..Line::default()
                 })
                 .collect(),
             synced: false,
@@ -398,6 +537,10 @@ fn score(record: &Record, query: &Query) -> Option<i64> {
     // Timing is the point, so a synced upload wins a tie.
     if record.synced().is_some() {
         score += 200;
+        // Worth no more than a second and a half of drift.
+        if record.has_word_sync {
+            score += 15;
+        }
     } else if record.plain().is_some() {
         score += 50;
     }
@@ -666,6 +809,7 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
             .map(|line| Line {
                 at_ms: None,
                 text: line.trim_end().to_string(),
+                ..Line::default()
             })
             .collect(),
         synced: false,
@@ -695,6 +839,7 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
             lines.push(Line {
                 at_ms: Some(at_ms),
                 text: body.to_string(),
+                ..Line::default()
             });
         }
     }
@@ -725,6 +870,120 @@ fn leading_stamp(text: &str) -> Option<(u32, usize)> {
     Some((minutes * 60_000 + seconds * 1_000 + fraction_ms, close + 2))
 }
 
+// ---- Lyricsfile -------------------------------------------------------------
+// The reading follows Rustify (github.com/Davidonchik/rustify, MIT).
+
+/// A YAML string on one line.
+fn scalar(text: &str) -> Option<String> {
+    if let Some(inner) = text.strip_prefix('\'') {
+        let inner = inner.strip_suffix('\'')?;
+        return (!inner.replace("''", "").contains('\'')).then(|| inner.replace("''", "'"));
+    }
+    if text.starts_with('"') {
+        return serde_json::from_str(text).ok();
+    }
+    (!text.starts_with(['|', '>', '&', '*', '!', '[', '{'])).then(|| text.to_owned())
+}
+
+/// A line or a word as the file has it.
+#[derive(Default)]
+struct Entry {
+    text: String,
+    at_ms: u32,
+    end_ms: Option<u32>,
+}
+
+/// The times of a line's words. Some files are timed so badly that most of a
+/// line passes at once; such a line is better off without them.
+fn word_times(text: &str, words: &[Entry]) -> Option<Vec<Word>> {
+    const RUSHED_MS: u32 = 50;
+    let mut out: Vec<Word> = Vec::with_capacity(words.len());
+    let mut at = 0;
+    for entry in words {
+        let word = entry.text.trim();
+        if word.is_empty() {
+            continue;
+        }
+        at = text.len() - text[at..].trim_start().len();
+        if !text[at..].starts_with(word) || out.last().is_some_and(|last| last.at_ms > entry.at_ms)
+        {
+            return None;
+        }
+        out.push(Word {
+            start: at,
+            at_ms: entry.at_ms,
+            end_ms: entry.end_ms.filter(|end| *end > entry.at_ms),
+        });
+        at += word.len();
+    }
+    let rushed = out
+        .windows(2)
+        .filter(|pair| pair[1].at_ms - pair[0].at_ms < RUSHED_MS)
+        .count();
+    (text[at..].trim().is_empty() && rushed * 2 <= out.len()).then_some(out)
+}
+
+/// The lines and words of a Lyricsfile, the YAML LRCLIB keeps word times in.
+/// Reads only the flat form that editors write; for anything else it answers
+/// `None`, and the LRC is used instead.
+fn parse_lyricsfile(file: &str) -> Option<Vec<Line>> {
+    let mut lines: Vec<(Entry, Vec<Entry>)> = Vec::new();
+    let mut margin = None;
+    for raw in file
+        .lines()
+        .skip_while(|line| line.trim_end() != "lines:")
+        .skip(1)
+    {
+        let body = raw.trim_start();
+        if body.is_empty() {
+            continue;
+        }
+        let indent = raw.len() - body.len();
+        let item = body.strip_prefix("- ");
+        if indent == 0 && item.is_none() {
+            break;
+        }
+        let margin = *margin.get_or_insert(indent);
+        let of_word = if item.is_some() {
+            indent > margin
+        } else {
+            indent > margin + 2
+        };
+        if item.is_some() && !of_word {
+            lines.push(Default::default());
+        }
+        let (line, words) = lines.last_mut()?;
+        if item.is_some() && of_word {
+            words.push(Entry::default());
+        }
+        let target = if of_word {
+            words.last_mut().unwrap_or(line)
+        } else {
+            line
+        };
+        let (key, value) = item.unwrap_or(body).split_once(':')?;
+        let value = value.trim();
+        match key.trim() {
+            "text" => target.text = scalar(value)?,
+            "start_ms" => target.at_ms = value.parse().ok()?,
+            "end_ms" => target.end_ms = value.parse().ok(),
+            _ => (),
+        }
+    }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|(line, words)| {
+            let text = line.text.trim();
+            Line {
+                at_ms: Some(line.at_ms),
+                words: word_times(text, &words).unwrap_or_default(),
+                text: text.to_owned(),
+            }
+        })
+        .collect();
+    (!lines.is_empty() && lines.is_sorted_by_key(|line| line.at_ms)).then_some(lines)
+}
+
 // ---- cache ------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
@@ -735,7 +994,8 @@ struct Cached {
 fn cache_key(query: &Query) -> String {
     let digest = Sha1::digest(
         format!(
-            "{}|{}|{}|{}",
+            // Answers from before words were timed go by another name.
+            "words|{}|{}|{}|{}",
             query.artist, query.title, query.album, query.duration_ms
         )
         .as_bytes(),
@@ -1020,7 +1280,77 @@ mod tests {
             instrumental: false,
             synced_lyrics: synced.then(|| "[00:01.00] a".to_string()),
             plain_lyrics: Some("a".to_string()),
+            ..Record::default()
         }
+    }
+
+    const FILE: &str = "version: \"1.0\"\nmetadata:\n  title: x\nlines:\n\
+        - text: \"I been tryna call \"\n  start_ms: 1000\n  end_ms: 2600\n  words:\n\
+        \x20 - text: \"I \"\n    start_ms: 1000\n    end_ms: 1200\n\
+        \x20 - text: \"been \"\n    start_ms: 1200\n    end_ms: 1400\n\
+        \x20 - text: 'tryna '\n    start_ms: 1400\n    end_ms: 1800\n\
+        \x20 - text: call\n    start_ms: 2000\n    end_ms: 2600\n\
+        - text: Не спи\n  start_ms: 3000\n  words:\n\
+        \x20 - text: Не\n    start_ms: 3000\n  - text: спи\n    start_ms: 3300\n\
+        plain: |\n  - text: no line\n";
+
+    fn timed_by_word() -> Lyrics {
+        let mut record = record("Song", "Artist", 100.0, true);
+        record.lyricsfile = Some(FILE.into());
+        assert!(!record.lyrics().unwrap().by_word(), "not said to be timed");
+        record.has_word_sync = true;
+        record.lyrics().unwrap()
+    }
+
+    #[test]
+    fn a_lyricsfile_times_each_word() {
+        let lyrics = timed_by_word();
+        assert_eq!(lyrics.lines.len(), 2);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "I been tryna call");
+        let starts: Vec<_> = line.words.iter().map(|word| word.start).collect();
+        assert_eq!(starts, [0, 2, 7, 13]);
+        assert_eq!(lyrics.lines[1].words[1].start, "Не ".len());
+        let mut broken = record("Song", "Artist", 100.0, true);
+        broken.has_word_sync = true;
+        broken.lyricsfile = Some("lines:\n- text: |\n    folded\n".into());
+        assert_eq!(broken.lyrics().unwrap().lines[0].text, "a", "the LRC");
+    }
+
+    #[test]
+    fn a_line_is_sung_word_by_word() {
+        let lyrics = timed_by_word();
+        let line = &lyrics.lines[0];
+        let sung = |at| line.sung(at).unwrap();
+        assert_eq!((sung(900).word, sung(900).next_ms), (0..0, Some(100)));
+        assert_eq!((sung(1300).word, sung(1300).part), (2..7, 0.5));
+        assert_eq!(sung(1300).next_ms, Some(0));
+        // Between two words, and after the last one, nothing moves.
+        assert_eq!((sung(1900).part, sung(1900).next_ms), (1.0, Some(100)));
+        assert_eq!((sung(9000).word, sung(9000).next_ms), (13..17, None));
+        assert_eq!(Line::default().sung(0), None);
+    }
+
+    #[test]
+    fn another_transcription_lends_its_word_times() {
+        let other = timed_by_word();
+        let mut lyrics = Lyrics {
+            lines: parse_lrc(
+                "[00:01.20]I been\n[00:01.60](Tryna) \u{2014} call\n\
+                 [00:03.00]Something else\n[00:20.00]I been",
+            ),
+            synced: true,
+            instrumental: false,
+        };
+        lyrics.time_words(&other);
+        let times = |line: &Line| -> Vec<(usize, u32)> {
+            line.words.iter().map(|w| (w.start, w.at_ms)).collect()
+        };
+        assert_eq!(times(&lyrics.lines[0]), [(0, 1000), (2, 1200)]);
+        let call = "(Tryna) \u{2014} ".len();
+        assert_eq!(times(&lyrics.lines[1]), [(0, 1400), (call, 2000)]);
+        assert!(lyrics.lines[2].words.is_empty(), "other words");
+        assert!(lyrics.lines[3].words.is_empty(), "another moment");
     }
 
     #[test]

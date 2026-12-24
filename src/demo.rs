@@ -877,6 +877,15 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
             .map(|(at_ms, text)| crate::lyrics::Line {
                 at_ms: Some(*at_ms),
                 text: (*text).to_string(),
+                words: text
+                    .split(' ')
+                    .enumerate()
+                    .map(|(index, word)| crate::lyrics::Word {
+                        start: word.as_ptr() as usize - text.as_ptr() as usize,
+                        at_ms: at_ms + 700 * index as u32,
+                        end_ms: None,
+                    })
+                    .collect(),
             })
             .collect(),
         synced: true,
@@ -6913,7 +6922,9 @@ mod tests {
         let drawn = |output: &egui::FullOutput| {
             output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Mesh(mesh)
-                    if mesh.texture_id == egui::TextureId::default() && !mesh.vertices.is_empty())
+                    if mesh.texture_id == egui::TextureId::default()
+                        // DJ's mark is a mesh too, and a small one.
+                        && mesh.calc_bounds().width() > 100.0)
             })
         };
         let spectrum = |output: &egui::FullOutput| drawn(output) && lines(output) < 20;

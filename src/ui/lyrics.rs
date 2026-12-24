@@ -81,6 +81,86 @@ fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
 }
 
+/// How many letters the edge between sung and unsung is spread over.
+const SUNG_EDGE: f32 = 1.5;
+/// How far the words still to come in the sung line stand out from the quiet
+/// lines around it.
+const COMING_WORDS: f32 = 0.35;
+
+/// `galley`, a line of left-to-right text, with the words sung so far in
+/// `sung` and the rest in `coming`. The word being sung fills up letter by
+/// letter.
+fn fill_words(
+    mut galley: std::sync::Arc<egui::Galley>,
+    text: &str,
+    at: &crate::lyrics::Sung,
+    coming: Color32,
+    sung: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let word = &text[at.word.clone()];
+    let edge = at.part * (word.trim_end().chars().count() as f32 + SUNG_EDGE);
+    for placed in &mut std::sync::Arc::make_mut(&mut galley).rows {
+        let row = std::sync::Arc::make_mut(&mut placed.row);
+        let last = row.visuals.glyph_vertex_range.end;
+        for (index, glyph) in row.glyphs.iter().enumerate() {
+            let first = glyph.first_vertex as usize;
+            let end = row
+                .glyphs
+                .get(index + 1)
+                .map_or(last, |next| next.first_vertex as usize);
+            // A colour picture's vertices carry no text colour.
+            if glyph.is_color || first >= end {
+                continue;
+            }
+            let letter = glyph.cluster as usize;
+            let vertices = &mut row.visuals.mesh.vertices[first..end];
+            let left = vertices.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
+            let right = vertices.iter().map(|v| v.pos.x).fold(f32::MIN, f32::max);
+            for vertex in vertices {
+                let filled = if letter < at.word.start {
+                    1.0
+                } else if letter >= at.word.end {
+                    0.0
+                } else {
+                    let before = text[at.word.start..letter].chars().count() as f32;
+                    let across = (vertex.pos.x - left) / (right - left).max(f32::EPSILON);
+                    ((edge - before - across) / SUNG_EDGE).clamp(0.0, 1.0)
+                };
+                vertex.color = blend(coming, sung, filled);
+            }
+        }
+    }
+    galley
+}
+
+/// Where the song is in `line`, for one that is lit and knows its words'
+/// times. Asks for the next frame while a word is being sung.
+fn sung_words(
+    ui: &egui::Ui,
+    line: &crate::lyrics::Line,
+    now: &crate::app::NowPlaying,
+    lit: f32,
+    is_active: bool,
+) -> Option<crate::lyrics::Sung> {
+    if lit <= 0.0 || crate::bidi::is_rtl(&line.text) {
+        return None;
+    }
+    let mut sung = line.sung(now.position_ms)?;
+    if is_active
+        && now.playing
+        && let Some(next) = sung.next_ms
+    {
+        theme::repaint_after(
+            ui.ctx(),
+            std::time::Duration::from_millis(u64::from(next.max(16))),
+        );
+    }
+    if crate::motion::reduced(ui.ctx()) && !sung.word.is_empty() {
+        sung.part = 1.0;
+    }
+    Some(sung)
+}
+
 /// What a line `grown` times its quiet size is drawn from: the size its
 /// letters are laid out at, as a multiple of the quiet size, and how far
 /// that picture is then scaled. Letters are only ever drawn at the quiet
@@ -343,8 +423,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 } else {
                     Sense::hover()
                 };
-                let response = if crate::bidi::is_rtl(text) {
-                    let galley = crate::bidi::layout(
+                let words = sung_words(ui, line, &now, lit, is_active);
+                let response = if words.is_some() || crate::bidi::is_rtl(text) {
+                    let mut galley = crate::bidi::layout(
                         ui.painter(),
                         text,
                         font,
@@ -353,6 +434,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                         usize::MAX,
                         None,
                     );
+                    if let Some(words) = &words {
+                        let coming = blend(quiet, palette.text, COMING_WORDS * lit);
+                        galley = fill_words(galley, text, words, coming, color);
+                    }
                     ui.add(egui::Label::new(galley).sense(sense))
                 } else {
                     ui.add(
@@ -1094,8 +1179,12 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 // Untimed words have nowhere to jump to, but a click on them
                 // is still on a line, so it must not reach the backdrop.
                 let sense = Sense::click();
-                let galley =
+                let mut galley =
                     crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None);
+                if let Some(words) = sung_words(ui, line, &now, lit, is_active) {
+                    let coming = blend(quiet, palette.text, COMING_WORDS * lit);
+                    galley = fill_words(galley, text, &words, coming, color);
+                }
                 let galley = scaled(galley, scale);
                 let center = ui.cursor().top() + galley.size().y * 0.5;
                 let edge = ((center - viewport.top()).min(viewport.bottom() - center)
@@ -1264,6 +1353,38 @@ mod tests {
     /// A scaled line takes the room of its size and is made of the letters
     /// already in the font atlas, where a line laid out at a size of its own
     /// adds its letters to it.
+    #[test]
+    fn a_line_fills_up_to_the_letter_being_sung() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = "Не спи со мной";
+            let galley = line_of(ui, text, 28.0);
+            let word = "Не ".len().."Не спи ".len();
+            let at = crate::lyrics::Sung {
+                word: word.clone(),
+                part: 0.4,
+                next_ms: Some(0),
+            };
+            let (coming, sung) = (egui::Color32::BLACK, egui::Color32::WHITE);
+            let filled = super::fill_words(galley, text, &at, coming, sung);
+            for placed in &filled.rows {
+                for glyph in placed.row.glyphs.iter().filter(|g| g.chr != ' ') {
+                    let vertices = &placed.row.visuals.mesh.vertices;
+                    let color = vertices[glyph.first_vertex as usize].color;
+                    let letter = glyph.cluster as usize;
+                    if letter < word.start {
+                        assert_eq!(color, sung, "{}", glyph.chr);
+                    } else if letter >= word.end || glyph.chr == 'и' {
+                        assert_eq!(color, coming, "{}", glyph.chr);
+                    } else if glyph.chr == 'с' {
+                        assert_eq!(color, sung, "the word's first letter");
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn a_scaled_line_adds_no_letters_to_the_font_atlas() {
         let ctx = egui::Context::default();
