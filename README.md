@@ -25,7 +25,8 @@
 > The fork lives on the `dj` branch, on top of 0.18.0, and adds:
 >
 > - **Spotify DJ:** it plays with its voice, takes typed requests, and has a panel that grows out of an orb in the player bar.
-> - **Mixed tracks:** the next track comes in over the end of the last one, on the beat when the tempos allow. DJ talks over both.
+> - **DJ with Soloist:** when Spotify's own player plays instead of the built-in one, DJ still takes requests and, on Linux, talks over its music. See [the guide](docs/_reference/soloist.md#spotifys-dj).
+> - **Mixed tracks:** the next track comes in over the end of the last one, on the beat when the tempos allow. DJ talks over both. Built-in player only.
 > - **Lyrics word by word,** with the word times [LRCLIB](https://lrclib.net) has.
 > - **A reworked sidebar and library,** and a window the desktop can show through.
 >

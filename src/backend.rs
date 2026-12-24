@@ -753,6 +753,13 @@ pub fn autostart() -> fastframe_autostart::Autostart {
 /// DJ takes several seconds to think; past this it has given up.
 const DJ_TIMEOUT: Duration = Duration::from_secs(40);
 
+/// What DJ's lines need to know of the Soloist they are heard over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DjOnSoloist {
+    /// Soloist levels its songs, so the lines are levelled to match.
+    pub normalised: bool,
+}
+
 pub enum Command {
     Soloist {
         enabled: bool,
@@ -917,9 +924,16 @@ pub enum Command {
     /// Ask Spotify's DJ for music.
     AskDj {
         request: u64,
-        prompt: String,
+        /// None leaves the choice to DJ.
+        prompt: Option<String>,
         /// Songs the answer should not open with, by URI.
         played: Vec<String>,
+        /// Soloist plays the answer, so DJ's lines have to be readied for it.
+        soloist: Option<DjOnSoloist>,
+    },
+    /// The songs that follow the set Soloist plays.
+    DjPage {
+        url: String,
     },
     /// What Spotify suggests asking DJ, given the song playing.
     DjSuggestions {
@@ -1145,6 +1159,11 @@ pub enum Event {
     DjAnswer {
         request: u64,
         result: Result<Box<librespot_core::spclient::dj::DjSet>, crate::dj::Failure>,
+    },
+    /// The songs that follow a set, for the page asked for by `url`.
+    DjPage {
+        url: String,
+        result: Result<Box<librespot_protocol::context_page::ContextPage>, crate::dj::Failure>,
     },
     DjSuggestions(Vec<String>),
     /// Track lyrics, or `None` when unavailable.
@@ -2886,7 +2905,9 @@ impl Worker {
                     request,
                     prompt,
                     played,
-                } => self.ask_dj(request, prompt, played),
+                    soloist,
+                } => self.ask_dj(request, prompt, played, soloist),
+                Command::DjPage { url } => self.fetch_dj_page(url),
                 Command::DjSuggestions { track } => self.fetch_dj_suggestions(track),
                 Command::Rootlist { import_pins } => self.fetch_rootlist(import_pins),
                 Command::RootlistFinished { generation, result } => {
@@ -4994,11 +5015,22 @@ impl Worker {
         self.start_album_type_lookup();
     }
 
-    fn ask_dj(&self, request: u64, prompt: String, played: Vec<String>) {
+    fn ask_dj(
+        &self,
+        request: u64,
+        prompt: Option<String>,
+        played: Vec<String>,
+        soloist: Option<DjOnSoloist>,
+    ) {
         let Some(engine) = self.engine.clone() else {
+            let failure = if soloist.is_some() {
+                crate::dj::Failure::NoAccess
+            } else {
+                crate::dj::Failure::NotConnected
+            };
             self.emit(Event::DjAnswer {
                 request,
-                result: Err(crate::dj::Failure::NotConnected),
+                result: Err(failure),
             });
             return;
         };
@@ -5006,10 +5038,28 @@ impl Worker {
         let waker = self.waker.clone();
         tokio::spawn(async move {
             let spclient = engine.session().spclient();
-            let answer =
-                tokio::time::timeout(DJ_TIMEOUT, spclient.dj_request(&prompt, &played)).await;
+            let answer = tokio::time::timeout(DJ_TIMEOUT, async {
+                match &prompt {
+                    Some(prompt) => spclient.dj_request(prompt, &played).await,
+                    None => spclient.dj_pick().await,
+                }
+            })
+            .await;
             let result = match answer {
-                Ok(Ok(set)) => Ok(Box::new(set)),
+                Ok(Ok(set)) => {
+                    if let Some(soloist) = soloist {
+                        let tracks: Vec<_> = set
+                            .context
+                            .pages
+                            .iter()
+                            .flat_map(|page| page.tracks.iter().cloned())
+                            .collect();
+                        crate::soloist::dj::BOOTH
+                            .open(engine.session(), &tracks, soloist.normalised)
+                            .await;
+                    }
+                    Ok(Box::new(set))
+                }
                 Ok(Err(error)) => {
                     log::warn!("DJ request failed: {error}");
                     Err(error.kind.into())
@@ -5017,6 +5067,32 @@ impl Worker {
                 Err(_) => Err(crate::dj::Failure::TimedOut),
             };
             let _ = events.send(Event::DjAnswer { request, result });
+            waker.wake();
+        });
+    }
+
+    /// Continues the set Soloist plays, which can't ask for more by itself.
+    fn fetch_dj_page(&self, url: String) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let spclient = engine.session().spclient();
+            let answer = tokio::time::timeout(DJ_TIMEOUT, spclient.get_context_page(&url)).await;
+            let result = match answer {
+                Ok(Ok(page)) => {
+                    crate::soloist::dj::BOOTH.extend(engine.session(), &page.tracks);
+                    Ok(Box::new(page))
+                }
+                Ok(Err(error)) => {
+                    log::warn!("DJ's set ends here: {error}");
+                    Err(error.kind.into())
+                }
+                Err(_) => Err(crate::dj::Failure::TimedOut),
+            };
+            let _ = events.send(Event::DjPage { url, result });
             waker.wake();
         });
     }

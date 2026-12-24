@@ -28,6 +28,8 @@ use crate::{
 pub const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 const DJ_LIST: &str = "/playlist/v2/playlist/37i9dQZF1EYkqdzj48dyYq";
 const SUGGESTIONS: &str = "/dj-interaction-manager/spotify.dj.interactionmanager.v0.DJInteractionManagerService/GetSuggestedPrompts";
+/// Names, in the shell DJ's playlist resolves to, the session with its tracks.
+const SESSION_URL: &str = "lexicon_context_url";
 /// Marks the pages of a request, which only this session can continue.
 pub(super) const PAGE_PREFIX: &str = "hm://dj-request/";
 const NEXT_PAGE: &str = "list-next-page";
@@ -116,6 +118,36 @@ impl SpClient {
             },
             line,
         })
+    }
+
+    /// A new set of DJ's own choosing, for a player that can't resolve DJ's
+    /// playlist by itself.
+    pub async fn dj_pick(&self) -> Result<DjSet, Error> {
+        let shell = self.get_context(DJ_URI).await?;
+        let session = shell
+            .metadata
+            .get(SESSION_URL)
+            .ok_or_else(|| Error::unavailable("Spotify DJ is not available here"))?;
+        let mut context = self.get_context_url(session).await?;
+        // The session holds every set since it began; the page after it is new.
+        let next = context
+            .pages
+            .last()
+            .and_then(|page| page.next_page_url.clone());
+        if let Some(next) = next {
+            match self.get_context_page(&next).await {
+                Ok(page) => context.pages = vec![page],
+                Err(e) => warn!("no new DJ set, taking up its session: {e}"),
+            }
+        }
+        let tracks = || context.pages.iter().flat_map(|page| &page.tracks);
+        if tracks().next().is_none() {
+            return Err(Error::not_found("DJ picked nothing"));
+        }
+        let line = tracks().next().and_then(spoken_line);
+        context.uri = Some(DJ_URI.into());
+        context.url = Some(format!("context://{DJ_URI}"));
+        Ok(DjSet { context, line })
     }
 
     /// Continues the request `url` belongs to. A page that fails ends it: the

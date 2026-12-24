@@ -41,7 +41,7 @@ pub struct Voice {
 pub static VOICE: Voice = Voice::new();
 
 impl Voice {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             muted: AtomicBool::new(false),
             skip: AtomicBool::new(false),
@@ -73,28 +73,35 @@ impl Voice {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
-    fn muted(&self) -> bool {
+    pub fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
     }
 
-    fn begin(&self, text: &str) {
+    /// A line begins, spoken by a decoder or by whoever took it from [`speak`].
+    pub fn begin(&self, text: &str) {
         // A skip asked for before this line was meant for another one.
         self.skip.store(false, Ordering::Relaxed);
         *self.line.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.into());
     }
 
     fn hear(&self, samples: &[f64]) {
-        let energy = samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64;
+        self.set_energy(samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64);
+    }
+
+    /// Takes the mean square of the samples being heard. Never waits.
+    pub fn set_energy(&self, energy: f64) {
         let level = (energy.sqrt() * 5.0).min(1.0) as f32;
         self.level.store(level.to_bits(), Ordering::Relaxed);
     }
 
-    fn end(&self) {
+    /// The line is over, or cut short.
+    pub fn end(&self) {
         self.level.store(0, Ordering::Relaxed);
         *self.line.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn interrupted(&self) -> bool {
+    /// The line being spoken is not wanted any more.
+    pub fn interrupted(&self) -> bool {
         self.muted() || self.skip.load(Ordering::Relaxed)
     }
 }
@@ -170,6 +177,38 @@ pub(crate) async fn narrate(
         end_ms: position_ms,
         voice: &VOICE,
         speaking: false,
+    })
+}
+
+/// A line on its own, for music this crate doesn't play: 44.1 kHz stereo.
+pub struct Spoken {
+    pub samples: Vec<f32>,
+    pub text: String,
+}
+
+/// Whether DJ has something to say as this track starts.
+pub fn introduces(narration: &Narration) -> bool {
+    has_script(narration, "intro") || has_script(narration, "jump")
+}
+
+/// The line that introduces a track, or None when it has none or the line
+/// can't be had. `normalised` says whether the music is levelled to Spotify's
+/// loudness target, which the line then sits at too.
+pub async fn speak(session: &Session, narration: &Narration, normalised: bool) -> Option<Spoken> {
+    let config = PlayerConfig {
+        normalisation: normalised,
+        normalisation_pregain_db: 0.0,
+        ..PlayerConfig::default()
+    };
+    let kind = if has_script(narration, "intro") {
+        "intro"
+    } else {
+        "jump"
+    };
+    let line = line(session, &config, narration, kind, 1.0).await?;
+    Some(Spoken {
+        samples: line.packets.iter().flatten().map(|s| *s as f32).collect(),
+        text: line.text,
     })
 }
 

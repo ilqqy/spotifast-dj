@@ -408,6 +408,10 @@ fn words(message: &Message, locale: Locale) -> String {
                 locale,
                 "DJ needs playback on this computer, and it isn't connected.",
             ),
+            Failure::NoAccess => gettext(
+                locale,
+                "DJ needs access to Spotify. Authorize it in Settings → Spotify Soloist.",
+            ),
             Failure::Unavailable => {
                 gettext(locale, "Spotify doesn't offer DJ requests to this account.")
             }

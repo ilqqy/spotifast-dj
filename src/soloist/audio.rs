@@ -368,6 +368,9 @@ impl Bridge {
         if message["is_active"] == false {
             self.state.playing.store(false, Ordering::Release);
         }
+        // Only this route has DJ's voice mixed into it.
+        #[cfg(target_os = "linux")]
+        super::dj::BOOTH.follow(message);
     }
 }
 
@@ -1497,6 +1500,7 @@ mod pipewire {
                     let frame = self.next_frame();
                     self.block[at..at + 2].copy_from_slice(&frame);
                 }
+                crate::soloist::dj::BOOTH.mix(&mut self.block[..count], self.output_rate);
             }
             let samples = &mut self.block[..count];
             self.eq.apply(samples);
@@ -3062,6 +3066,20 @@ mod pipewire {
             }
         }
 
+        /// Nor does DJ's voice, from its first word to the music's return.
+        #[test]
+        fn dj_s_voice_never_allocates_on_the_realtime_thread() {
+            let booth = crate::soloist::dj::speaking();
+            let mut block = vec![0.5; CHUNK];
+            COUNT.with(|count| count.set(0));
+            COUNTING.with(|counting| counting.set(true));
+            for _ in 0..200 {
+                booth.mix(&mut block, 48_000);
+            }
+            COUNTING.with(|counting| counting.set(false));
+            assert_eq!(COUNT.with(Cell::get), 0);
+        }
+
         /// What the private tests below need: a bridge to the private null
         /// sink, and a stand-in for Soloist playing a tone at it.
         struct Private {
@@ -3185,6 +3203,78 @@ mod pipewire {
                 let _ = self.source.wait().await;
                 let _ = self.feed.await;
             }
+        }
+
+        /// The mean of a tenth of a second of what the sink plays, and its
+        /// peak around that.
+        async fn heard(output: &str) -> (f32, f32) {
+            let recorded = tokio::process::Command::new("pw-record")
+                .args([
+                    "--target",
+                    output,
+                    "--properties",
+                    "{ stream.capture.sink=true }",
+                    "--raw",
+                    "--format",
+                    "f32",
+                    "--rate",
+                    "44100",
+                    "--channels",
+                    "2",
+                    "--sample-count",
+                    "13230",
+                    "-",
+                ])
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output();
+            let recorded = tokio::time::timeout(Duration::from_secs(5), recorded)
+                .await
+                .unwrap()
+                .unwrap()
+                .stdout;
+            let samples: Vec<f32> = recorded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|sample| f32::from_le_bytes(*sample))
+                .collect();
+            assert!(samples.len() >= 8_820, "nothing was recorded");
+            let end = &samples[samples.len() - 8_820..];
+            let mean = end.iter().sum::<f32>() / end.len() as f32;
+            let peak = end.iter().map(|x| (x - mean).abs()).fold(0.0, f32::max);
+            (mean, peak)
+        }
+
+        /// DJ's line, here a steady level, over the tone Soloist plays: from
+        /// Soloist's own report of the song to what the sink gets.
+        #[tokio::test]
+        #[ignore = "requires a private PipeWire with WirePlumber, see SOLOIST_AUDIO_TEST_OUTPUT"]
+        async fn dj_is_heard_over_the_route_and_then_the_music_alone() {
+            let output = std::env::var("SOLOIST_AUDIO_TEST_OUTPUT").unwrap();
+            let private = Private::open().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (mean, music) = heard(&output).await;
+            assert!(mean.abs() < 0.005 && (music - 0.1).abs() < 0.01);
+
+            crate::soloist::dj::ready("spotify:track:a", 3_000);
+            private.bridge.update(&json!({
+                "type": "playback_state", "status": "playing", "is_active": true,
+                "item": {"uri": "spotify:track:a"}, "position": {"position_ms": 20},
+            }));
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let (voice, under) = heard(&output).await;
+            assert!((voice - 0.1).abs() < 0.01, "the voice: {voice}");
+            assert!((under - 0.02).abs() < 0.005, "music under it: {under}");
+
+            tokio::time::sleep(Duration::from_millis(4_000)).await;
+            let (after, music) = heard(&output).await;
+            assert!(after.abs() < 0.005, "the voice is over: {after}");
+            assert!((music - 0.1).abs() < 0.01, "music as before: {music}");
+            crate::soloist::dj::BOOTH.settle();
+            assert_eq!(librespot_playback::narration::VOICE.line(), None);
+            println!("DJ over the route: voice {voice}, music under it {under}, after {music}");
+            private.finish().await;
         }
 
         /// Every client that left used to risk the route, by way of "unknown

@@ -36,6 +36,8 @@ impl Message {
 pub enum Failure {
     /// Playback on this computer isn't connected.
     NotConnected,
+    /// Soloist plays, but the session DJ answers through isn't signed in.
+    NoAccess,
     /// Spotify offers this account no DJ, or no requests.
     Unavailable,
     /// DJ had no songs for the request.
@@ -179,6 +181,21 @@ impl Chat {
     pub fn pick(&mut self) {
         self.say(Message::Picked);
         self.thought = Some(Thought::new(false));
+    }
+
+    /// Notes that DJ picks the next set and its answer is to be played from
+    /// here. It takes the place of an answer still awaited.
+    pub fn await_pick(&mut self, choice: u64) -> u64 {
+        // The panel's button has said so already.
+        if self.waiting() || !self.thinking() {
+            self.pick();
+        }
+        self.last_request += 1;
+        self.waiting = Some(Waiting {
+            request: self.last_request,
+            choice,
+        });
+        self.last_request
     }
 
     /// Gives up on a set DJ was to pick that never started.

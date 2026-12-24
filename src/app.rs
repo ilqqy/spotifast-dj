@@ -570,6 +570,8 @@ pub struct App {
     pub soloist_onboarding: crate::settings::SoloistOnboarding,
     pub soloist_key: String,
     pub soloist_device_id: Option<String>,
+    /// The DJ set our Soloist plays, as far as it has been handed over.
+    soloist_dj: Option<SoloistDj>,
     pub soloist_update: Option<String>,
     soloist_select: bool,
     /// When `soloist_status` last became what it is now.
@@ -1411,6 +1413,7 @@ impl App {
             soloist_onboarding,
             soloist_key: String::new(),
             soloist_device_id: None,
+            soloist_dj: None,
             soloist_update: None,
             soloist_select: false,
             soloist_status_at: Instant::now(),
@@ -3297,6 +3300,7 @@ impl App {
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
                 Event::DjAnswer { request, result } => self.receive_dj_answer(request, result),
+                Event::DjPage { url, result } => self.receive_dj_page(&url, result),
                 Event::DjSuggestions(suggestions) => self.dj.suggestions = suggestions,
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
@@ -11513,9 +11517,120 @@ impl App {
             let played = self.dj.played_before(&prompt);
             self.backend.send(Command::AskDj {
                 request,
-                prompt,
+                prompt: Some(prompt),
                 played,
+                soloist: self.dj_on_soloist(),
             });
+        }
+    }
+
+    /// With Soloist chosen, it plays what DJ answers, never the built-in
+    /// player.
+    fn dj_on_soloist(&self) -> Option<crate::backend::DjOnSoloist> {
+        self.settings
+            .soloist_enabled
+            .then_some(crate::backend::DjOnSoloist {
+                normalised: self.settings.soloist_normalize,
+            })
+    }
+
+    /// Soloist is handed songs, not DJ's playlist: whether it could play that
+    /// is not known, and it would not say what it speaks. DJ's own pick is
+    /// asked for like a request instead.
+    fn pick_dj_for_soloist(&mut self) {
+        self.clear_play_pending();
+        let request = self.dj.await_pick(self.play_search_serial);
+        self.backend.send(Command::AskDj {
+            request,
+            prompt: None,
+            played: Vec::new(),
+            soloist: self.dj_on_soloist(),
+        });
+    }
+
+    /// Hands the set to our Soloist as a list. Its last song asks for more.
+    fn play_dj_on_soloist(&mut self, context: librespot_protocol::context::Context) {
+        let next = context
+            .pages
+            .last()
+            .and_then(|page| page.next_page_url.clone());
+        let uris = dj_songs(context.pages.iter().flat_map(|page| &page.tracks));
+        let (Some(device), Some(last)) = (self.soloist_device_id.clone(), uris.last().cloned())
+        else {
+            return;
+        };
+        self.soloist_dj = Some(SoloistDj {
+            last,
+            next,
+            asked: false,
+        });
+        self.selected_device = Some(device.clone());
+        self.queue_start_pending = Some(self.target());
+        let remote = |action, play| ApiRequest::Remote {
+            action,
+            device_id: Some(device.clone()),
+            play,
+            position_ms: 0,
+            percent: 0,
+            flag: false,
+            repeat: String::new(),
+        };
+        // Shuffled, the lines would introduce the wrong songs.
+        if self.shuffle_wanted {
+            self.shuffle_wanted = false;
+            self.shuffle_set_at = Some(Instant::now());
+            self.backend.api(remote(RemoteAction::Shuffle, None));
+        }
+        let mut play = PlayRequest::tracks(uris);
+        play.offset_position = Some(0);
+        self.backend.api(remote(RemoteAction::Play, Some(play)));
+    }
+
+    /// Soloist reached the last song it was handed of DJ's set.
+    fn continue_dj_on_soloist(&mut self, playing: &str) {
+        if let Some(set) = &mut self.soloist_dj
+            && set.last == playing
+            && let Some(url) = set.next.clone()
+            && !std::mem::replace(&mut set.asked, true)
+        {
+            self.backend.send(Command::DjPage { url });
+        }
+    }
+
+    /// The songs that follow go to the queue, which Soloist plays next as
+    /// nothing is left of the list.
+    fn receive_dj_page(
+        &mut self,
+        url: &str,
+        result: Result<Box<librespot_protocol::context_page::ContextPage>, crate::dj::Failure>,
+    ) {
+        let targeted = self.targets_own_soloist();
+        let Some(set) = self
+            .soloist_dj
+            .as_mut()
+            .filter(|set| set.asked && set.next.as_deref() == Some(url))
+        else {
+            return;
+        };
+        let page = result.ok().filter(|_| targeted);
+        let uris = dj_songs(page.iter().flat_map(|page| &page.tracks));
+        let Some(last) = uris.last().cloned() else {
+            // The set ends here, and with it what DJ says.
+            set.next = None;
+            return;
+        };
+        *set = SoloistDj {
+            last,
+            next: page.and_then(|page| page.next_page_url.clone()),
+            asked: false,
+        };
+        self.write_queue_adds(uris, self.pending_queue_adds.len());
+    }
+
+    /// Something else plays now, so DJ falls silent.
+    fn leave_dj_on_soloist(&mut self) {
+        if self.soloist_dj.take().is_some() {
+            crate::soloist::dj::BOOTH.close();
         }
     }
 
@@ -11532,8 +11647,19 @@ impl App {
             Ok(set) => *set,
             Err(failure) => return self.dj.say(Message::Failed(failure)),
         };
+        let soloist = self.settings.soloist_enabled;
         if !wanted {
+            if soloist {
+                self.soloist_dj = None;
+                crate::soloist::dj::BOOTH.close();
+            }
             return self.dj.say(Message::Superseded);
+        }
+        if soloist && self.soloist_waiting() {
+            // It stopped while DJ was thinking.
+            return self
+                .dj
+                .say(Message::Failed(crate::dj::Failure::NotConnected));
         }
         self.dj
             .say(set.line.map_or(Message::Playing, Message::Said));
@@ -11552,10 +11678,14 @@ impl App {
             shuffle: None,
             at: Instant::now(),
         });
-        self.queue_start_pending = Some(Target::Local);
-        // DJ answers through this computer's session, so it plays here.
-        self.backend
-            .player(PlayerCommand::LoadDjSet(Box::new(set.context)));
+        if soloist {
+            self.play_dj_on_soloist(set.context);
+        } else {
+            self.queue_start_pending = Some(Target::Local);
+            // DJ answers through this computer's session, so it plays here.
+            self.backend
+                .player(PlayerCommand::LoadDjSet(Box::new(set.context)));
+        }
         self.optimistic_playing = Some((true, Instant::now()));
     }
 
@@ -11580,6 +11710,12 @@ impl App {
         if self.wait_for_liked_songs(&request, shuffle_first) {
             return;
         }
+        if request.context_uri.as_deref() == Some(crate::made_for_you::DJ_URI)
+            && self.targets_own_soloist()
+        {
+            return self.pick_dj_for_soloist();
+        }
+        self.leave_dj_on_soloist();
         // Shuffle applies across contexts until disabled. A selected row still
         // starts first; otherwise choose a random starting track.
         let mut request = request;
@@ -15988,10 +16124,11 @@ impl App {
                 // One skipped at once counts too: asking again is no wish for it.
                 if self.playing_context_uri().as_deref() == Some(crate::made_for_you::DJ_URI) {
                     self.dj.started();
-                    if now.local {
+                    if now.local || self.targets_own_soloist() {
                         self.dj.note_played(&now.uri, &now.title);
                     }
                 }
+                self.continue_dj_on_soloist(&now.uri);
                 self.listening = Some(Listening {
                     uri: now.uri.clone(),
                     listened: std::time::Duration::ZERO,
@@ -16943,6 +17080,29 @@ fn autoplay_seed(
     }
     let near_end = before.position_now() + 3_000 >= track.duration_ms;
     near_end.then(|| track.uri.clone())
+}
+
+/// DJ's set as far as our Soloist has it. Soloist plays a list and can't ask
+/// DJ for more, so this does.
+#[derive(Debug)]
+struct SoloistDj {
+    /// The last song handed over.
+    last: String,
+    /// Where the set goes on.
+    next: Option<String>,
+    /// The songs at `next` were asked for.
+    asked: bool,
+}
+
+fn dj_songs<'a>(
+    tracks: impl IntoIterator<Item = &'a librespot_protocol::context_track::ContextTrack>,
+) -> Vec<String> {
+    tracks
+        .into_iter()
+        .filter(|track| track.uri().starts_with("spotify:track:"))
+        .map(|track| track.uri().to_owned())
+        .take(MAX_PLAYED_URIS)
+        .collect()
 }
 
 /// The most songs a plain track list hands the player.
@@ -25698,6 +25858,91 @@ mod tests {
             | ApiRequest::ShufflePlay { play, .. } => play,
             other => panic!("not a play: {other:?}"),
         }
+    }
+
+    fn dj_page(
+        songs: &[&str],
+        next: Option<&str>,
+    ) -> librespot_protocol::context_page::ContextPage {
+        librespot_protocol::context_page::ContextPage {
+            tracks: songs
+                .iter()
+                .map(|uri| librespot_protocol::context_track::ContextTrack {
+                    uri: Some((*uri).into()),
+                    ..Default::default()
+                })
+                .collect(),
+            next_page_url: next.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    /// What DJ answers goes to Soloist as a list, in DJ's order, and never to
+    /// the built-in player. Its last song brings the next page to the queue.
+    #[test]
+    fn soloist_plays_what_dj_answers_and_goes_on() {
+        let (ctx, mut app) = listening_on_soloist("soloist-dj");
+        app.selected_device = Some("own".into());
+        app.shuffle_wanted = true;
+        let set = |page| {
+            Ok(Box::new(librespot_core::spclient::dj::DjSet {
+                context: librespot_protocol::context::Context {
+                    pages: vec![page],
+                    ..Default::default()
+                },
+                line: None,
+            }))
+        };
+        app.ask_dj("jazz");
+        let page = dj_page(&["spotify:track:a", "spotify:track:b"], Some("hm://next"));
+        app.receive_dj_answer(1, set(page));
+        assert!(app.backend.take_player_commands().is_empty());
+        let sent = app.backend.take_remote_play_requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent_play(&sent[0]).context_uri, None);
+        assert_eq!(
+            sent_play(&sent[0]).uris,
+            ["spotify:track:a", "spotify:track:b"]
+        );
+        assert!(!app.shuffle_wanted, "shuffled lines introduce other songs");
+        assert_eq!(
+            app.playing_context_uri().as_deref(),
+            Some(crate::made_for_you::DJ_URI)
+        );
+
+        app.continue_dj_on_soloist("spotify:track:a");
+        assert!(!app.soloist_dj.as_ref().unwrap().asked);
+        app.continue_dj_on_soloist("spotify:track:b");
+        assert!(app.soloist_dj.as_ref().unwrap().asked);
+        app.receive_dj_page("hm://other", Ok(Box::new(dj_page(&["spotify:track:x"], None))));
+        assert!(app.backend.take_queue_requests().is_empty());
+        app.receive_dj_page("hm://next", Ok(Box::new(dj_page(&["spotify:track:c"], None))));
+        let queued = app.backend.take_queue_requests();
+        assert!(matches!(
+            &queued[..],
+            [ApiRequest::AddManyToQueue { uris, device_id, .. }]
+                if uris == &["spotify:track:c"] && device_id.as_deref() == Some("own")
+        ));
+        assert_eq!(app.soloist_dj.as_ref().unwrap().last, "spotify:track:c");
+
+        // Left to DJ, the choice is asked for rather than sent as a playlist.
+        app.apply(Action::PlayDj, &ctx);
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        assert!(app.dj.waiting() && app.dj.thinking());
+        app.receive_dj_answer(2, set(dj_page(&["spotify:track:d"], None)));
+        let sent = app.backend.take_remote_play_requests();
+        assert_eq!(sent_play(&sent[0]).uris, ["spotify:track:d"]);
+
+        app.apply(
+            Action::PlayContext {
+                uri: "spotify:album:other".into(),
+                offset_uri: None,
+                offset_index: None,
+            },
+            &ctx,
+        );
+        assert!(app.soloist_dj.is_none(), "DJ leaves with its set");
+        app.backend.shutdown();
     }
 
     /// Soloist cannot load Liked Songs as a context (#1464): it gets the

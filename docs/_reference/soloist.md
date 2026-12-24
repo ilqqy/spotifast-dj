@@ -205,6 +205,25 @@ when it ends, as local playback does. With Shuffle Play, Spotifast turns
 shuffle on first. With Autoplay off, or a song resumed partway through, the
 play keeps the Spotify playback request, and the song stops at its end.
 
+### Spotify's DJ
+
+DJ works with Soloist too, for listeners the built-in player doesn't play for.
+What DJ picks, asked for in words or left to it, comes through the separate
+librespot session, so **Settings → Spotify Soloist → Spotify access →
+Authorize** has to be done once. Soloist gets the songs as a plain list with
+shuffle off. When the last one starts, Spotifast asks DJ for more and adds them
+to Soloist's queue.
+
+Soloist knows nothing of what DJ says about those songs. On Linux Spotifast
+fetches each line and mixes it into Soloist's sound as its song starts, with
+the music lowered under it. A line that comes more than 8 seconds into its song
+is left out, and closing remarks after a song are not spoken. **Auto-skip
+voice** and skipping a line work as they do in the built-in player. On macOS
+and Windows, and on Linux without PipeWire, the songs play without the voice.
+
+Mixing tracks into each other needs the built-in player: Soloist hands over one
+finished stream, with the next song in it only once the last has ended.
+
 Lyrics also keep their existing sources. Spotify's own lyrics are tried when
 the separate librespot session is signed in, even while Soloist plays. Soloist
 does not supply lyrics through its API or replace that session's login. Without

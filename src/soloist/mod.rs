@@ -1,6 +1,7 @@
 //! Optional, user-installed Spotify Soloist. Spotifast owns only the child it
 //! started, and keeps its files and credentials separate from librespot.
 mod audio;
+pub mod dj;
 pub mod install;
 mod owned;
 #[cfg(target_os = "linux")]
@@ -772,6 +773,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                     // playing into nothing: only starting it again helps.
                     if bridge.routed() { rebuilt_at = None; }
                     client.audio_delay(bridge.delay_ms());
+                    dj::BOOTH.settle();
                     if rebuilt_at.is_some_and(|at| at.elapsed() >= REROUTE_LIMIT) && bridge.playing() {
                         log::warn!("Soloist did not return to its rebuilt audio route");
                         bail!(Failure::AudioLost);
@@ -872,6 +874,11 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                             }
                         }
                         idle = !active || player_idle;
+                        // The event need not name the song, and DJ's line for
+                        // it has to begin with it.
+                        if logged_in && kind == "track_changed" && dj::BOOTH.is_open() {
+                            reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
+                        }
                         if matches!(kind, "track_changed" | "playback_changed" | "device_changed" | "context_changed" | "options_changed" | "queue_changed" | "position_sync" | "volume_changed") {
                             pending_queue |= matches!(kind, "queue_changed" | "track_changed" | "options_changed");
                             if changed.elapsed() >= Duration::from_millis(400) {
@@ -923,6 +930,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         result => result,
     };
     client.listening(None);
+    dj::BOOTH.hush();
     // Always reap our own child before another launch or sign-out cleanup.
     let _ = child.kill().await;
     let _ = child.wait().await;

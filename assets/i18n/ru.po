@@ -4941,6 +4941,10 @@ msgid "DJ needs playback on this computer, and it isn't connected."
 msgstr "DJ играет на этом компьютере, а воспроизведение здесь не подключено."
 
 #: src/ui/dj.rs
+msgid "DJ needs access to Spotify. Authorize it in Settings → Spotify Soloist."
+msgstr "DJ нужен доступ к Spotify. Разрешите его в «Настройки → Spotify Soloist»."
+
+#: src/ui/dj.rs
 msgid "Spotify doesn't offer DJ requests to this account."
 msgstr "Spotify не даёт этому аккаунту отправлять запросы DJ."
 
