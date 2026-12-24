@@ -951,6 +951,7 @@ fn native_options(
                 // Windows has no equivalent to macOS's floating traffic lights.
                 // Removing its decorations lets the app surface fill the window.
                 .with_decorations(main_window_decorated(fastframe_titlebar::enabled()))
+                .with_transparent(true)
                 .with_inner_size(size)
                 .with_min_inner_size(inner_size.unwrap_or(spotifast::window::MAIN_MIN_SIZE))
                 .with_fullscreen(fullscreen);
@@ -999,6 +1000,14 @@ fn demo_native_options(
 #[cfg(test)]
 mod native_window_tests {
     use super::*;
+
+    #[test]
+    fn main_windows_allow_theme_transparency() {
+        for fullscreen in [false, true] {
+            let options = native_options(fullscreen, None, None, Geometry::default());
+            assert_eq!(options.viewport.transparent, Some(true));
+        }
+    }
 
     /// A reader that closes the pipe early ends the command quietly.
     #[test]
@@ -1565,14 +1574,8 @@ impl eframe::App for Shell {
         self.stalls = stalls;
     }
 
-    /// The mini player's window is see-through where the skin leaves it
-    /// out; the big window paints itself over eframe's own ground.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.app.settings.winamp_window {
-            [0.0; 4]
-        } else {
-            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
-        }
+        [0.0; 4]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

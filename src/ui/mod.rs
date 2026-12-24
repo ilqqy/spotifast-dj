@@ -578,7 +578,10 @@ fn header_wash(
 ) -> Option<(Color32, Color32)> {
     if let Some(art) = art {
         let strength = if overview { 0.45 } else { 0.85 };
-        return Some((blend(palette.window, art, strength), palette.window));
+        return Some((
+            blend_background(palette.window, art, strength),
+            palette.window,
+        ));
     }
     (palette.tint.a() > 0).then_some((palette.tint, Color32::TRANSPARENT))
 }
@@ -722,6 +725,11 @@ pub fn blend(base: Color32, tint: Color32, amount: f32) -> Color32 {
     color
 }
 
+fn blend_background(base: Color32, tint: Color32, amount: f32) -> Color32 {
+    let [r, g, b, _] = blend(base.to_opaque(), tint.to_opaque(), amount).to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, base.a())
+}
+
 fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
     if app.toasts.is_empty() {
         return;
@@ -841,6 +849,30 @@ mod window_chrome_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_tints_keep_theme_alpha_and_opaque_theme_colours() {
+        let tint = Color32::from_rgb(200, 60, 100);
+        for palette in [theme::Palette::dark(), theme::Palette::light()] {
+            for amount in [0.0, 0.1, 0.45, 0.85, 1.0] {
+                assert_eq!(
+                    blend_background(palette.window, tint, amount),
+                    blend(palette.window, tint, amount)
+                );
+                for alpha in [0, 64, 128, 192] {
+                    let base = Color32::from_rgba_unmultiplied(40, 80, 120, alpha);
+                    assert_eq!(blend_background(base, tint, amount).a(), alpha);
+                }
+            }
+            let mut translucent = palette;
+            translucent.window = Color32::from_rgba_unmultiplied(40, 80, 120, 128);
+            for overview in [false, true] {
+                let (top, bottom) = header_wash(&translucent, overview, Some(tint)).unwrap();
+                assert_eq!(top.a(), 128);
+                assert_eq!(bottom.a(), 128);
+            }
+        }
+    }
 
     /// A page fades from its cover's colour while art tints the interface,
     /// otherwise from the palette's own wash, and from nothing when the

@@ -394,7 +394,9 @@ fn waveform(
 /// Ease the final fill's RGB. Untinted custom panels keep their alpha while
 /// the colour returns to the panel colour.
 fn eased_fill(ctx: &egui::Context, panel: Color32, tint: Option<Color32>) -> Color32 {
-    let target = tint.map_or(panel, |tint| super::blend(panel, tint, TINT_STRENGTH));
+    let target = tint.map_or(panel, |tint| {
+        super::blend_background(panel, tint, TINT_STRENGTH)
+    });
     // Color32 stores premultiplied RGB, so interpolate unmultiplied channels.
     let [r, g, b, _] = target.to_srgba_unmultiplied();
     // A new pass after sign-out gets new ids without clearing other animations.
@@ -1272,8 +1274,8 @@ mod player_bar_tint_tests {
             let ctx = egui::Context::default();
             assert_eq!(frame(&ctx, 0.0, panel, None), panel);
             let art = Color32::from_rgb(200, 40, 90);
-            frame(&ctx, 0.1, panel, Some(art));
-            frame(&ctx, 0.6, panel, Some(art));
+            assert_eq!(frame(&ctx, 0.1, panel, Some(art)).a(), panel.a());
+            assert_eq!(frame(&ctx, 0.6, panel, Some(art)).a(), panel.a());
             assert_eq!(frame(&ctx, 0.7, panel, None).a(), panel.a());
             assert_eq!(frame(&ctx, 1.2, panel, None), panel);
         }
