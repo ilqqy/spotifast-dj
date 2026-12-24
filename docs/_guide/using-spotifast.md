@@ -299,7 +299,8 @@ The seek slider previews on press and seeks on release.
 
 The default local output smooths volume and mute changes over 30 ms. Explicit
 track changes and play/pause/stop use nominal 50 ms fades. Stopping can shorten
-the fade to the queued audio. Natural track transitions remain gapless.
+the fade to the queued audio. Natural track transitions remain gapless, or are
+mixed while **Mix tracks like a DJ** is on.
 
 Left and right arrows adjust a focused volume slider by five percentage
 points, or the seek slider by one percent of the song. Screen readers can

@@ -22,14 +22,19 @@ use crate::decoder::PassthroughDecoder;
 use crate::{
     audio::{AudioDecrypt, AudioFetchParams, AudioFile, AudioFileHead, StreamLoaderController},
     audio_backend::Sink,
+    blend::{self, Blended, Outgoing, Plan, Song},
     config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig},
     convert::Converter,
     core::{
         Error, FileId, Session, SpotifyId, SpotifyUri,
         audio_key::{AudioKey, AudioKeyError},
+        spclient::beats::Beat,
         util::SeqGenerator,
     },
-    decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, SymphoniaDecoder},
+    decoder::{
+        AudioDecoder, AudioPacket, AudioPacketPosition, DecoderError, DecoderResult,
+        SymphoniaDecoder,
+    },
     local_file::{LocalFileLookup, create_local_file_lookup},
     metadata::audio::{AudioFileFormat, AudioFiles, AudioItem},
     mixer::VolumeGetter,
@@ -48,6 +53,13 @@ use tokio::sync::{mpsc, oneshot};
 use crate::SAMPLES_PER_SECOND;
 
 const PRELOAD_NEXT_TRACK_BEFORE_END_DURATION_MS: u32 = 30000;
+
+/// How far ahead of the moment a track is left for the next one the player
+/// acts: more than any packet lasts, so none runs past it.
+const LEAVE_AHEAD_MS: f64 = 100.0;
+
+/// The longest and the shortest a track plays on under DJ's voice.
+const TALK_OVER_MS: std::ops::RangeInclusive<f64> = 3_000.0..=8_000.0;
 
 /// How much of an upcoming track's file [`Player::prefetch`] downloads ahead:
 /// about three seconds of audio at 320 kbit/s, enough to start playing while
@@ -71,6 +83,7 @@ pub const PCM_AT_0DBFS: f64 = 1.0;
 const SPOTIFY_OGG_HEADER_END: u64 = 0xa7;
 
 const LOAD_HANDLES_POISON_MSG: &str = "load handles mutex should not be poisoned";
+const BEATS_POISON_MSG: &str = "beats mutex should not be poisoned";
 
 pub type PlayerResult = Result<(), Error>;
 
@@ -119,6 +132,62 @@ struct PlayerInternal {
 
     local_file_lookup: Arc<LocalFileLookup>,
     prefetches: Prefetches,
+
+    /// The beats of the tracks around the current one, empty until they are
+    /// known, and for good when Spotify has none.
+    beats: Arc<Mutex<HashMap<SpotifyUri, Arc<Vec<Beat>>>>>,
+    /// How the track that just ended early goes over into the next.
+    leaving: Option<Leaving>,
+}
+
+struct Leaving {
+    next: SpotifyUri,
+    way: Way,
+    /// Where the track that is left stands.
+    at_ms: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// The music of both, mixed.
+    Blend(Plan),
+    /// Under what DJ says about the next one.
+    TalkOver { leave_ms: f64 },
+}
+
+impl Way {
+    fn leave_ms(&self) -> f64 {
+        match self {
+            Self::Blend(plan) => plan.leave_ms,
+            Self::TalkOver { leave_ms } => *leave_ms,
+        }
+    }
+}
+
+/// Whether `next` follows `item` on their album. Such tracks are often one
+/// piece of music, and gapless is how they were meant.
+fn goes_on(item: &AudioItem, next: &AudioItem) -> bool {
+    match (&item.unique_fields, &next.unique_fields) {
+        (
+            UniqueFields::Track {
+                album,
+                number,
+                disc_number,
+                ..
+            },
+            UniqueFields::Track {
+                album: next_album,
+                number: next_number,
+                disc_number: next_disc,
+                ..
+            },
+        ) => {
+            album == next_album
+                && (disc_number == next_disc && number + 1 == *next_number
+                    || disc_number + 1 == *next_disc && *next_number == 1)
+        }
+        _ => false,
+    }
 }
 
 /// A track's metadata, resolved to the file that will be played.
@@ -639,6 +708,8 @@ impl Player {
 
                 local_file_lookup: Arc::new(local_file_lookup),
                 prefetches: Arc::default(),
+                beats: Arc::default(),
+                leaving: None,
             };
 
             // While PlayerInternal is written as a future, it still contains blocking code.
@@ -890,6 +961,19 @@ enum PlayerPreload {
 }
 
 type Decoder = Box<dyn AudioDecoder + Send>;
+
+/// Stands in for a decoder while it is being wrapped in another.
+struct Nothing;
+
+impl AudioDecoder for Nothing {
+    fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError> {
+        Ok(position_ms)
+    }
+
+    fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>> {
+        Ok(None)
+    }
+}
 
 enum PlayerState {
     Stopped,
@@ -1931,7 +2015,17 @@ impl Future for PlayerInternal {
                                 }
                             }
 
+                            let played_to = result.as_ref().and_then(|(position, packet)| {
+                                let frames = packet.samples().ok()?.len() / 2;
+                                Some(
+                                    f64::from(position.position_ms)
+                                        + frames as f64 / blend::FRAMES_PER_MS,
+                                )
+                            });
                             self.handle_packet(result, normalisation_factor);
+                            if let Some(played_to) = played_to {
+                                self.leave_for_next_track(played_to);
+                            }
                         }
                         Err(e) => {
                             error!(
@@ -1972,7 +2066,11 @@ impl Future for PlayerInternal {
 
                 if (!*suggested_to_preload_next_track)
                     && ((duration_ms as i64 - stream_position_ms as i64)
-                        < PRELOAD_NEXT_TRACK_BEFORE_END_DURATION_MS as i64)
+                        < if blend::enabled() {
+                            blend::PRELOAD_BEFORE_END_MS
+                        } else {
+                            PRELOAD_NEXT_TRACK_BEFORE_END_DURATION_MS
+                        } as i64)
                     && stream_loader_controller.range_to_end_available()
                 {
                     *suggested_to_preload_next_track = true;
@@ -2273,6 +2371,7 @@ impl PlayerInternal {
         start_playback: bool,
     ) {
         self.playing_narration = self.narrations.get(&track_id).cloned();
+        self.fetch_beats(&track_id);
         let audio_item = Box::new(loaded_track.audio_item.clone());
 
         self.send_event(PlayerEvent::TrackChanged { audio_item });
@@ -2336,6 +2435,161 @@ impl PlayerInternal {
         }
     }
 
+    /// Asks for a track's beats in the background, if tracks are to be mixed.
+    fn fetch_beats(&self, track_id: &SpotifyUri) {
+        if !blend::enabled() || !matches!(track_id, SpotifyUri::Track { .. }) {
+            return;
+        }
+        {
+            let mut beats = self.beats.lock().expect(BEATS_POISON_MSG);
+            if beats.contains_key(track_id) {
+                return;
+            }
+            // Only the tracks around the current one matter.
+            if beats.len() >= 16 {
+                beats.clear();
+            }
+            beats.insert(track_id.clone(), Arc::default());
+        }
+        let (session, beats, track_id) =
+            (self.session.clone(), self.beats.clone(), track_id.clone());
+        tokio::spawn(async move {
+            match session.spclient().get_beats(&track_id).await {
+                Ok(found) => {
+                    info!("<{track_id}> has {} beats", found.len());
+                    beats
+                        .lock()
+                        .expect(BEATS_POISON_MSG)
+                        .insert(track_id, Arc::new(found));
+                }
+                Err(e) => {
+                    warn!("No beats for <{track_id}>, it can only be faded: {e}");
+                }
+            }
+        });
+    }
+
+    /// Ends the current track where the next one is to come in over it, if
+    /// that is now. The next load picks up what is left of it.
+    fn leave_for_next_track(&mut self, played_to_ms: f64) {
+        if !blend::enabled() || !self.config.gapless || self.config.passthrough {
+            return;
+        }
+        let PlayerState::Playing {
+            track_id,
+            play_request_id,
+            decoder,
+            audio_item,
+            duration_ms,
+            ..
+        } = &self.state
+        else {
+            return;
+        };
+        let duration_ms = f64::from(*duration_ms);
+        if duration_ms - played_to_ms > f64::from(blend::PRELOAD_BEFORE_END_MS) {
+            return;
+        }
+        let PlayerPreload::Ready {
+            track_id: next,
+            loaded_track,
+        } = &self.preload
+        else {
+            return;
+        };
+        let is_music =
+            |uri: &SpotifyUri| matches!(uri, SpotifyUri::Track { .. } | SpotifyUri::Local { .. });
+        if next == track_id
+            || !is_music(track_id)
+            || !is_music(next)
+            || loaded_track.stream_position_ms != 0
+            || decoder.speaks_after()
+        {
+            return;
+        }
+        let way = if let Some(intro_ms) = loaded_track.decoder.intro_ms() {
+            let on = (intro_ms / 2.0).clamp(*TALK_OVER_MS.start(), *TALK_OVER_MS.end());
+            Way::TalkOver {
+                leave_ms: (duration_ms - on).max(played_to_ms),
+            }
+        } else if goes_on(audio_item, &loaded_track.audio_item) {
+            return;
+        } else {
+            let [ours, theirs] = {
+                let beats = self.beats.lock().expect(BEATS_POISON_MSG);
+                [track_id, next].map(|uri| beats.get(uri).cloned().unwrap_or_default())
+            };
+            let Some(plan) = blend::plan(
+                Song {
+                    duration_ms,
+                    beats: &ours,
+                },
+                Song {
+                    duration_ms: f64::from(loaded_track.duration_ms),
+                    beats: &theirs,
+                },
+                played_to_ms,
+            ) else {
+                return;
+            };
+            Way::Blend(plan)
+        };
+        if way.leave_ms() > played_to_ms + LEAVE_AHEAD_MS {
+            return;
+        }
+        info!("Leaving <{track_id}> at {played_to_ms:.0} ms for <{next}>: {way:?}");
+        let (track_id, play_request_id, next) = (track_id.clone(), *play_request_id, next.clone());
+        self.state.playing_to_end_of_track();
+        self.leaving = Some(Leaving {
+            next,
+            way,
+            at_ms: played_to_ms,
+        });
+        self.send_event(PlayerEvent::EndOfTrack {
+            track_id,
+            play_request_id,
+        });
+    }
+
+    /// Brings in `next` over the track that was left for it.
+    fn bring_in(&mut self, leaving: Leaving, next: &mut PlayerLoadedTrackData) {
+        let config = resolve_auto_normalisation(&self.config, self.auto_normalise_as_album);
+        let last = match mem::replace(&mut self.state, PlayerState::Stopped) {
+            PlayerState::EndOfTrack { loaded_track, .. } => loaded_track,
+            state => {
+                self.state = state;
+                return;
+            }
+        };
+        let gain = NormalisationData::get_factor(&config, last.normalisation_data)
+            / NormalisationData::get_factor(&config, next.normalisation_data);
+        let last = Outgoing::new(last.decoder, gain);
+        match leaving.way {
+            Way::TalkOver { .. } => {
+                // Without a line after all, the next track starts as ever.
+                let _ = next.decoder.talk_over(last);
+            }
+            Way::Blend(mut plan) => {
+                // This may be blocking, though the start of the file is there.
+                if plan.enter_ms > 0.0
+                    && let Err(e) = next.decoder.seek(plan.enter_ms as u32)
+                {
+                    warn!("Fading in from the start, unable to go to the beat: {e}");
+                    plan.enter_ms = 0.0;
+                    plan.speed = 1.0;
+                }
+                next.stream_position_ms = plan.enter_ms as u32;
+                let track = mem::replace(&mut next.decoder, Box::new(Nothing));
+                next.decoder = Box::new(Blended::new(
+                    plan,
+                    last,
+                    plan.leave_ms - leaving.at_ms,
+                    track,
+                ));
+            }
+        }
+    }
+
     /// Whether the current decoder speaks the lines `track_id` now has, so it can be reused.
     fn speaks_current_lines(&self, track_id: &SpotifyUri) -> bool {
         self.narrations.get(track_id) == self.playing_narration.as_ref()
@@ -2348,6 +2602,10 @@ impl PlayerInternal {
         play: bool,
         position_ms: u32,
     ) -> PlayerResult {
+        let leaving = self
+            .leaving
+            .take()
+            .filter(|leaving| play && position_ms == 0 && leaving.next == track_id);
         let play_request_id =
             play_request_id_option.unwrap_or(self.play_request_id_generator.get());
 
@@ -2498,6 +2756,9 @@ impl PlayerInternal {
                         // This may be blocking
                         loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
                     }
+                    if let Some(leaving) = leaving {
+                        self.bring_in(leaving, &mut loaded_track);
+                    }
                     self.start_playback(track_id, play_request_id, *loaded_track, play);
                     return Ok(());
                 } else {
@@ -2606,6 +2867,7 @@ impl PlayerInternal {
 
     fn handle_command_preload(&mut self, track_id: SpotifyUri) {
         debug!("Preloading track");
+        self.fetch_beats(&track_id);
         let mut preload_track = true;
         // check whether the track is already loaded somewhere or being loaded.
         if let PlayerPreload::Loading {

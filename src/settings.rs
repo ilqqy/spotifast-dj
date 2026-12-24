@@ -275,6 +275,9 @@ pub struct Settings {
     pub normalisation: bool,
     pub autoplay: bool,
     pub gapless: bool,
+    /// Mix the end of a track into the start of the next, on the beat where
+    /// both keep the same time.
+    pub mix_tracks: bool,
     /// Leave out what Spotify's DJ says between songs.
     pub dj_skip_speech: bool,
     /// The output local playback uses: the id of a device
@@ -513,6 +516,7 @@ impl Default for Settings {
             normalisation: false,
             autoplay: true,
             gapless: true,
+            mix_tracks: true,
             dj_skip_speech: false,
             audio_device: None,
             local_files_folder: None,

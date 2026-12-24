@@ -752,6 +752,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let normalize_volume = gettext(locale, "Normalize volume");
     let autoplay = gettext(locale, "Autoplay");
     let gapless = gettext(locale, "Gapless playback");
+    let mix_tracks = gettext(locale, "Mix tracks like a DJ");
     let keep_playing = gettext(locale, "Keep music playing when the window closes");
     let audio_cache = gettext(locale, "Audio cache");
     let apply_playback = gettext(locale, "Apply and restart playback");
@@ -847,8 +848,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         )
         .when(!cfg!(target_os = "macos")),
         RowText::new(start_with_computer.clone(), start_detail).when(start_available),
+        RowText::new(
+            mix_tracks.clone(),
+            gettext(
+                locale,
+                "The next track comes in over the end of the last one, on the beat when their tempos allow. Needs gapless playback; albums in order stay unmixed.",
+            ),
+        ),
     ];
-    for index in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12] {
+    for index in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 16] {
         playback_rows[index].available &= built_in;
     }
     if section_matches(&needle, &playback, &playback_rows) {
@@ -972,6 +980,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if widgets::switch(ui, &palette, &gapless, &mut app.settings.gapless).changed() {
                     changed = true;
                     playback_dirty = true;
+                }
+            });
+            filtered_row(ui, &palette, &needle, &playback, &playback_rows[16], |ui| {
+                let on = &mut app.settings.mix_tracks;
+                if widgets::switch(ui, &palette, &mix_tracks, on).changed() {
+                    // From the next transition on; the player keeps playing.
+                    librespot_playback::blend::set_enabled(*on);
+                    changed = true;
                 }
             });
             filtered_row(ui, &palette, &needle, &playback, &playback_rows[6], |ui| {

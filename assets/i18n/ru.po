@@ -1582,6 +1582,14 @@ msgstr "Когда музыка закончится, играют похожи�
 msgid "Play tracks without silence between them."
 msgstr "Треки воспроизводятся без тишины между ними."
 
+#: src/ui/settings.rs
+msgid "Mix tracks like a DJ"
+msgstr "Сводить треки, как диджей"
+
+#: src/ui/settings.rs
+msgid "The next track comes in over the end of the last one, on the beat when their tempos allow. Needs gapless playback; albums in order stay unmixed."
+msgstr "Следующий трек вступает поверх конца предыдущего, в бит, если темп позволяет. Нужно воспроизведение без пауз; альбомы, идущие по порядку, не сводятся."
+
 #: src/ui/settings.rs:800
 msgid ""
 "Spotifast hides to the system tray. Quit from the tray menu or with Ctrl+Q."

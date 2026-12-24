@@ -4,7 +4,7 @@
 //! after its track, never over it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Cursor,
     sync::{
         Mutex, PoisonError,
@@ -17,6 +17,7 @@ use librespot_core::{Session, spclient::dj::spoken_text};
 use symphonia::core::probe::Hint;
 
 use crate::{
+    blend::{self, Fader, Feed, Outgoing},
     config::PlayerConfig,
     decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, DecoderResult, SymphoniaDecoder},
     player::db_to_ratio,
@@ -107,6 +108,18 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 const TARGET_LUFS: f64 = -14.0;
 const DEFAULT_LOUDNESS: (f64, f64) = (-16.0, -3.0);
 
+/// How loud music is under DJ's voice.
+const UNDER_VOICE: f64 = 0.2;
+/// How long before DJ is done the track it announces comes in.
+const COME_IN_MS: f64 = 5_000.0;
+/// How long music takes to make room for the voice, to come in under it, to
+/// come up after it, and to leave.
+const DUCK_MS: f64 = 800.0;
+const RISE_UNDER_MS: f64 = 1_500.0;
+const RISE_AFTER_MS: f64 = 1_200.0;
+const LEAVE_MS: f64 = 3_000.0;
+const SILENT_FRAMES: usize = 1024;
+
 /// Wraps a track's decoder with its DJ lines, or returns it unchanged when it
 /// has none. A line that fails to arrive is dropped: losing it is much smaller
 /// than losing the music.
@@ -149,6 +162,7 @@ pub(crate) async fn narrate(
         return track;
     }
     Box::new(Narrated {
+        bed: (blend::enabled() && intro.is_some()).then(Bed::default),
         intro,
         track,
         track_done: false,
@@ -201,7 +215,7 @@ async fn line(
 
     let mut hint = Hint::new();
     hint.with_extension("mp3");
-    let decoder = match SymphoniaDecoder::new(Cursor::new(mp3.to_vec()), hint) {
+    let mut decoder = match SymphoniaDecoder::new(Cursor::new(mp3.to_vec()), hint) {
         Ok(decoder) => decoder,
         Err(e) => {
             warn!("DJ {kind} line undecodable, skipping it: {e}");
@@ -215,11 +229,8 @@ async fn line(
     let gain = line_factor(config, loudness, true_peak) / track_factor;
     info!("DJ {kind} line ready, {} bytes, gain {gain:.2}", mp3.len());
 
-    Some(Line {
-        decoder: Box::new(decoder),
-        gain,
-        text: spoken_text(field("ssml")).unwrap_or_default(),
-    })
+    let text = spoken_text(field("ssml")).unwrap_or_default();
+    Some(Line::new(&mut decoder, gain, text))
 }
 
 /// What a line needs to sit at the level normalised music plays at: Spotify's
@@ -233,27 +244,48 @@ fn line_factor(config: &PlayerConfig, loudness: f64, true_peak: f64) -> f64 {
     factor.min(db_to_ratio(-true_peak))
 }
 
+/// A line, decoded ahead: a few seconds of speech, whose end has to be known
+/// before it comes.
 struct Line {
-    decoder: Box<dyn AudioDecoder + Send>,
-    gain: f64,
+    packets: VecDeque<Vec<f64>>,
+    /// Samples in `packets`.
+    left: usize,
     text: String,
 }
 
 impl Line {
-    /// The next packet of the line, or None once it ends or fails.
-    fn next(&mut self) -> Option<AudioPacket> {
-        match self.decoder.next_packet() {
-            Ok(Some((_, AudioPacket::Samples(mut samples)))) => {
-                samples.iter_mut().for_each(|s| *s *= self.gain);
-                Some(AudioPacket::Samples(samples))
-            }
-            Ok(Some((_, packet))) => Some(packet),
-            Ok(None) => None,
-            Err(e) => {
-                warn!("DJ line failed mid-play, dropping the rest: {e}");
-                None
+    fn new(decoder: &mut dyn AudioDecoder, gain: f64, text: String) -> Self {
+        let mut packets = VecDeque::new();
+        loop {
+            match decoder.next_packet() {
+                Ok(Some((_, AudioPacket::Samples(mut samples)))) => {
+                    samples.iter_mut().for_each(|s| *s *= gain);
+                    packets.push_back(samples);
+                }
+                Ok(Some((_, AudioPacket::Raw(_)))) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("DJ line is cut short, dropping the rest: {e}");
+                    break;
+                }
             }
         }
+        Self {
+            left: packets.iter().map(Vec::len).sum(),
+            packets,
+            text,
+        }
+    }
+
+    /// The next packet of the line, or None once it ends.
+    fn next(&mut self) -> Option<AudioPacket> {
+        let samples = self.packets.pop_front()?;
+        self.left -= samples.len();
+        Some(AudioPacket::Samples(samples))
+    }
+
+    fn left_ms(&self) -> f64 {
+        (self.left / 2) as f64 / blend::FRAMES_PER_MS
     }
 }
 
@@ -261,6 +293,8 @@ impl Line {
 /// stays the track's throughout: 0 while it is introduced, its end while the
 /// DJ signs off.
 struct Narrated {
+    /// The introduction is spoken over music, rather than before it.
+    bed: Option<Bed>,
     intro: Option<Line>,
     track: Box<dyn AudioDecoder + Send>,
     track_done: bool,
@@ -271,7 +305,96 @@ struct Narrated {
     speaking: bool,
 }
 
+/// The music under an introduction: the end of the last track, if that led
+/// here, and then the start of the one announced.
+struct Bed {
+    last: Option<Outgoing>,
+    last_level: Fader,
+    feed: Feed,
+    level: Fader,
+    /// The announced track is playing.
+    started: bool,
+    /// The length of the introduction, once it has begun.
+    intro_ms: Option<f64>,
+}
+
+impl Default for Bed {
+    fn default() -> Self {
+        Self {
+            last: None,
+            last_level: Fader::at(1.0),
+            feed: Feed::default(),
+            level: Fader::at(0.0),
+            started: false,
+            intro_ms: None,
+        }
+    }
+}
+
 impl Narrated {
+    /// The next packet of an introduction and the music under it. Goes on
+    /// after the last word, until the track is as loud as it should be.
+    fn speak_over(&mut self, mut bed: Bed) -> DecoderResult<(AudioPacketPosition, AudioPacket)> {
+        let intro_ms = *bed
+            .intro_ms
+            .get_or_insert_with(|| self.intro.as_ref().map_or(0.0, Line::left_ms));
+        let spoken = self.intro.take().and_then(|intro| self.speak(intro));
+        let mut samples = match spoken {
+            Some((intro, AudioPacket::Samples(samples))) => {
+                self.intro = Some(intro);
+                samples
+            }
+            _ => vec![0.0; SILENT_FRAMES * 2],
+        };
+        match &self.intro {
+            Some(intro) if intro.left_ms() > COME_IN_MS.min(intro_ms / 2.0) => {
+                bed.last_level.go(UNDER_VOICE, DUCK_MS);
+            }
+            Some(_) => {
+                bed.started = true;
+                bed.last_level.go(0.0, LEAVE_MS);
+                bed.level.go(UNDER_VOICE, RISE_UNDER_MS);
+            }
+            None => {
+                bed.started = true;
+                bed.last_level.go(0.0, LEAVE_MS);
+                bed.level.go(1.0, RISE_AFTER_MS);
+            }
+        }
+        if bed.started {
+            self.end_ms = bed.feed.position_ms();
+        }
+        let position = AudioPacketPosition {
+            position_ms: self.end_ms,
+            skipped: false,
+        };
+        for frame in samples.chunks_exact_mut(2) {
+            if let Some(last) = &mut bed.last {
+                let level = bed.last_level.next();
+                let music = last.next();
+                frame[0] += music[0] * level;
+                frame[1] += music[1] * level;
+            }
+            if bed.started
+                && let Some(music) = bed.feed.next(self.track.as_mut())?
+            {
+                let level = bed.level.next();
+                frame[0] += music[0] * level;
+                frame[1] += music[1] * level;
+            }
+        }
+        if bed.last_level.rests_at(0.0) {
+            bed.last = None;
+        }
+        if self.intro.is_none() && bed.last.is_none() && bed.level.rests_at(1.0) {
+            // From here on the track's own packets, after what is left of one.
+            samples.extend(bed.feed.rest().into_iter().flatten());
+        } else {
+            self.bed = Some(bed);
+        }
+        Ok((position, AudioPacket::Samples(samples)))
+    }
+
     /// The next packet of a line, which is over once it has none.
     fn speak(&mut self, mut line: Line) -> Option<(Line, AudioPacket)> {
         if !self.speaking {
@@ -312,10 +435,27 @@ impl Drop for Narrated {
 }
 
 impl AudioDecoder for Narrated {
+    fn intro_ms(&self) -> Option<f64> {
+        self.intro.as_ref().map(Line::left_ms)
+    }
+
+    fn talk_over(&mut self, last: Outgoing) -> Option<Outgoing> {
+        if self.intro.is_none() {
+            return Some(last);
+        }
+        self.bed.get_or_insert_default().last = Some(last);
+        None
+    }
+
+    fn speaks_after(&self) -> bool {
+        self.outro.is_some() && !self.voice.muted()
+    }
+
     /// Seeking means the listener wants the music, so an introduction still
     /// playing is abandoned. The closing remark stays: it follows the end.
     fn seek(&mut self, position_ms: u32) -> Result<u32, crate::decoder::DecoderError> {
         self.hush();
+        self.bed = None;
         self.intro = None;
         self.track_done = false;
         self.track.seek(position_ms)
@@ -327,6 +467,9 @@ impl AudioDecoder for Narrated {
             skipped: false,
         };
 
+        if let Some(bed) = self.bed.take() {
+            return self.speak_over(bed).map(Some);
+        }
         if let Some(intro) = self.intro.take()
             && let Some((intro, packet)) = self.speak(intro)
         {
@@ -391,6 +534,7 @@ mod tests {
     #[test]
     fn plays_the_track_through_without_lines() {
         let mut narrated = Narrated {
+            bed: None,
             intro: None,
             track: Box::new(Fake { next: 0, n: 3 }),
             track_done: false,
@@ -403,11 +547,7 @@ mod tests {
     }
 
     fn line(n: u32) -> Option<Line> {
-        Some(Line {
-            decoder: Box::new(Fake { next: 0, n }),
-            gain: 0.5,
-            text: "Hello".into(),
-        })
+        Some(Line::new(&mut Fake { next: 0, n }, 0.5, "Hello".into()))
     }
 
     /// Tests run side by side, so each has a voice of its own.
@@ -419,6 +559,7 @@ mod tests {
     fn a_skipped_line_gives_way_to_the_music() {
         let voice = voice();
         let mut narrated = Narrated {
+            bed: None,
             intro: line(5),
             track: Box::new(Fake { next: 0, n: 2 }),
             track_done: false,
@@ -442,6 +583,7 @@ mod tests {
     fn a_muted_dj_and_a_dropped_track_leave_no_line_behind() {
         let voice = voice();
         let narrated = || Narrated {
+            bed: None,
             intro: line(5),
             track: Box::new(Fake { next: 0, n: 2 }),
             track_done: false,
@@ -465,6 +607,7 @@ mod tests {
     #[test]
     fn the_dj_speaks_before_and_after_at_the_tracks_edges() {
         let mut narrated = Narrated {
+            bed: None,
             intro: line(2),
             track: Box::new(Fake { next: 0, n: 3 }),
             track_done: false,
@@ -493,6 +636,7 @@ mod tests {
     #[test]
     fn seeking_skips_the_intro_but_keeps_the_outro() {
         let mut narrated = Narrated {
+            bed: None,
             intro: line(5),
             track: Box::new(Fake { next: 0, n: 5 }),
             track_done: false,
@@ -509,6 +653,7 @@ mod tests {
     #[test]
     fn seeking_resumes_the_track() {
         let mut narrated = Narrated {
+            bed: None,
             intro: None,
             track: Box::new(Fake { next: 0, n: 5 }),
             track_done: false,
@@ -538,5 +683,74 @@ mod tests {
             ..PlayerConfig::default()
         };
         assert_eq!(line_factor(&off, -16.0, -3.0), 1.0);
+    }
+
+    #[test]
+    fn dj_talks_over_the_end_of_one_track_and_the_start_of_the_next() {
+        use crate::blend::tests::{hear, sound};
+        let introduced = |voice| Narrated {
+            bed: None,
+            // Silence, so that only the music is heard.
+            intro: Some(Line::new(sound(12_000, |_| 0.0).as_mut(), 1.0, "Hi".into())),
+            track: sound(30_000, |_| 0.5),
+            track_done: false,
+            outro: None,
+            end_ms: 0,
+            voice,
+            speaking: false,
+        };
+        let mut narrated = introduced(voice());
+        assert_eq!(narrated.intro_ms().map(f64::round), Some(12_000.0));
+        let last = Outgoing::new(sound(6_000, |_| 0.25), 4.0);
+        assert!(narrated.talk_over(last).is_none());
+        let (heard, positions) = hear(&mut narrated);
+        let at = |ms: f64| heard[(ms * blend::FRAMES_PER_MS) as usize];
+        assert!(at(0.0) > 0.99, "the last track, as loud as it was");
+        assert!((at(3_000.0) - 0.2).abs() < 1e-9, "and then under the voice");
+        assert!(at(6_500.0) < 0.01, "until it ends");
+        assert!((at(9_500.0) - 0.1).abs() < 1e-9, "the next one comes in");
+        assert!((at(14_000.0) - 0.5).abs() < 1e-9, "and is on its own");
+        assert!(
+            heard
+                .windows(2)
+                .all(|pair| (pair[1] - pair[0]).abs() < 0.01)
+        );
+        let length = heard.len() as f64 / blend::FRAMES_PER_MS;
+        assert!((length - 37_000.0).abs() < 50.0, "{length}");
+        assert!(positions.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+
+        // Skipped, DJ stops and the music doesn't.
+        let voice = voice();
+        let mut narrated = introduced(voice);
+        let last = Outgoing::new(sound(20_000, |_| 0.25), 4.0);
+        assert!(narrated.talk_over(last).is_none());
+        for _ in 0..100 {
+            narrated.next_packet().unwrap();
+        }
+        voice.skip();
+        let (heard, _) = hear(&mut narrated);
+        assert_eq!(voice.line(), None);
+        assert!(heard.iter().all(|x| *x > 0.1), "never silent");
+        assert_eq!(heard[heard.len() - 1], 0.5);
+        let length = heard.len() as f64 / blend::FRAMES_PER_MS;
+        assert!((length - 30_000.0).abs() < 50.0, "{length}");
+    }
+
+    #[test]
+    fn without_a_line_the_last_track_is_given_back() {
+        use crate::blend::tests::sound;
+        let mut narrated = Narrated {
+            bed: None,
+            intro: None,
+            track: sound(1_000, |_| 0.5),
+            track_done: false,
+            outro: line(1),
+            end_ms: 0,
+            voice: voice(),
+            speaking: false,
+        };
+        assert!(narrated.speaks_after() && narrated.intro_ms().is_none());
+        let last = Outgoing::new(sound(1_000, |_| 0.5), 1.0);
+        assert!(narrated.talk_over(last).is_some());
     }
 }

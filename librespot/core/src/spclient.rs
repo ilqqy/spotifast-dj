@@ -47,6 +47,7 @@ use serde::Serialize;
 use sysinfo::System;
 use thiserror::Error;
 
+pub mod beats;
 pub mod dj;
 
 component! {

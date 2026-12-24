@@ -2,6 +2,8 @@ use std::ops::Deref;
 
 use thiserror::Error;
 
+use crate::blend::Outgoing;
+
 #[cfg(feature = "passthrough-decoder")]
 mod passthrough_decoder;
 #[cfg(feature = "passthrough-decoder")]
@@ -77,6 +79,22 @@ impl Deref for AudioPacketPosition {
 pub trait AudioDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError>;
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>;
+
+    /// How long is spoken before the music, if anything is.
+    fn intro_ms(&self) -> Option<f64> {
+        None
+    }
+
+    /// Plays the end of the last track under what is spoken before this one.
+    /// Gives it back when nothing is.
+    fn talk_over(&mut self, last: Outgoing) -> Option<Outgoing> {
+        Some(last)
+    }
+
+    /// Whether something is said after the music, which then has to end.
+    fn speaks_after(&self) -> bool {
+        false
+    }
 }
 
 impl From<DecoderError> for librespot_core::error::Error {
