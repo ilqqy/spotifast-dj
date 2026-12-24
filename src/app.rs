@@ -6797,9 +6797,7 @@ impl App {
                             .collect()
                     })
                 });
-                if let Some(mut playlists) = playlists {
-                    playlists
-                        .retain(|playlist| playlist.uri != crate::made_for_you::UNSUPPORTED_DJ_URI);
+                if let Some(playlists) = playlists {
                     home.made_for_you = Loadable::Loaded(playlists);
                     home.made_for_you_personalized = personalized;
                 }
@@ -11513,7 +11511,11 @@ impl App {
             self.shuffle_set_at = Some(Instant::now());
             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         }
-        let shuffle = shuffle_first || self.shuffle_wanted;
+        // A DJ session is a sequence of sets with lines spoken between their
+        // tracks; shuffled, the lines would introduce the wrong songs. The
+        // shuffle preference is kept for whatever plays next.
+        let dj = request.context_uri.as_deref() == Some(crate::made_for_you::DJ_URI);
+        let shuffle = (shuffle_first || self.shuffle_wanted) && !dj;
         if request.offset_uri.is_none()
             && request.offset_position.is_none()
             && request.uris.is_empty()
