@@ -352,6 +352,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().data_mut(|data| data.insert_temp(lead_id(), lead));
             let fit = topbar_fit(search_room, controls, badges(true), badges(false));
             let search_width = fit.search;
+            let badge_space = if fit.labels {
+                badges(true)
+            } else {
+                badges(false)
+            };
+            let right_width = controls + badge_space;
+            let used_left = width - ui.available_width();
+            let content_width = width - window_controls.topbar_width;
+            let min_left = used_left;
+            let max_left = (content_width - right_width - search_width).max(min_left);
+            let ideal_left = ((content_width - search_width) * 0.5).clamp(min_left, max_left);
+            ui.add_space(ideal_left - used_left);
             let id = egui::Id::unique("global-search");
             let before = app.search.query.clone();
             if app.search.focus_requested {
