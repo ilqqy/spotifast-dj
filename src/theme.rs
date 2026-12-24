@@ -325,12 +325,45 @@ pub fn text_rendering() -> fastframe_text::TextRendering {
 
 /// Install fonts, icons, and the base style once.
 pub fn install(ctx: &egui::Context) {
+    ctx.on_end_pass(
+        "clickable-cursor",
+        std::sync::Arc::new(|ui| {
+            let ctx = ui.ctx();
+            let arrow_id = egui::Id::unique(("arrow-cursor", ctx.viewport_id()));
+            let arrow_ids = ctx
+                .data_mut(|data| data.remove_temp::<Vec<egui::Id>>(arrow_id))
+                .unwrap_or_default();
+            if ctx.output(|output| output.cursor_icon != egui::CursorIcon::Default) {
+                return;
+            }
+            let hovered = ctx.interaction_snapshot(|state| state.hovered.clone());
+            if hovered.into_iter().any(|id| {
+                !arrow_ids.contains(&id)
+                    && ctx.read_response(id).is_some_and(|response| {
+                        response.enabled() && response.hovered() && response.sense.senses_click()
+                    })
+            }) {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }),
+    );
     install_fonts(ctx);
     egui_extras::install_image_loaders(ctx);
     fastframe_icons::install::<Icon>(ctx);
     fastframe_titlebar::install(ctx);
     // Colour emoji over every text egui draws (see `crate::emoji`).
     ctx.add_plugin(fastframe_emoji::EmojiPlugin::default());
+}
+
+pub fn keep_arrow_cursor(response: &Response) {
+    if response.hovered() {
+        let ctx = &response.ctx;
+        let id = egui::Id::unique(("arrow-cursor", ctx.viewport_id()));
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<egui::Id>>(id)
+                .push(response.id);
+        });
+    }
 }
 
 /// Applies the palette to egui's own widgets so dialogs, menus, and text
@@ -1470,8 +1503,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Native desktop apps keep the arrow over buttons and switch to the
-    /// hand only over links (#508).
     /// An icon button keeps the control height of its size, whatever the
     /// icon's size: a 26-point icon sits in a 38-point square, as the
     /// player's controls always did, and a 17-point one (the heart) in 28.
@@ -1497,7 +1528,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_links_show_the_hand_cursor() {
+    fn clickable_controls_show_the_hand_cursor() {
         let ctx = egui::Context::default();
         install(&ctx);
         let palette = Palette::dark();
@@ -1536,9 +1567,9 @@ pub(crate) mod tests {
         draw(&ctx, None);
         let ((button, link_rect, icon), _) = draw(&ctx, None);
         let (_, over_button) = draw(&ctx, Some(button.center()));
-        assert_eq!(over_button, egui::CursorIcon::Default);
+        assert_eq!(over_button, egui::CursorIcon::PointingHand);
         let (_, over_icon) = draw(&ctx, Some(icon.center()));
-        assert_eq!(over_icon, egui::CursorIcon::Default);
+        assert_eq!(over_icon, egui::CursorIcon::PointingHand);
         let (_, over_link) = draw(&ctx, Some(link_rect.center()));
         assert_eq!(over_link, egui::CursorIcon::PointingHand);
     }

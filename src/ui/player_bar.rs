@@ -76,6 +76,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // An open tooltip stays while the pointer is inside its widget's
                 // rect, and this one spans the bar: offer it only while the empty
                 // space itself is hovered, not the controls over it.
+                theme::keep_arrow_cursor(&empty);
                 let empty = if empty.hovered() {
                     empty.on_hover_text_at_pointer(gettext(
                         app.locale,

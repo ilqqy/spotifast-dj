@@ -1738,6 +1738,7 @@ fn track_row_contents(
     let mut response = ui.interact(space, ids.next(), Sense::click_and_drag());
     response.set_intrinsic_size(size);
     let rect = ui.layout().align_size_within_rect(size, response.rect);
+    theme::keep_arrow_cursor(&response);
     let rect = rect.translate(vec2(0.0, row.shift));
     row_widget_info(ui, app, &row, &response);
     if response.gained_focus() {
