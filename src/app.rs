@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use egui::Color32;
 
+use librespot_playback::narration::VOICE;
+
 use crate::api::PlayRequest;
 use crate::api::models::{
     Album, Artist, ArtistRef, Device, PlayableItem, PlaybackState, Playlist, PlaylistItem, Queue,
@@ -1246,6 +1248,7 @@ fn link_recording(
 impl App {
     pub fn new(waker: &Waker, dirs: AppDirs, mut settings: Settings, options: AppOptions) -> Self {
         let milkdrop_backdrop = settings.lyrics_milkdrop;
+        VOICE.set_muted(settings.dj_skip_speech);
         // The legacy password file has no endpoint of its own. Keep the old
         // settings beside it until migration binds that password in the store.
         settings.proxy_password_legacy |= dirs.proxy_secret_file().try_exists().unwrap_or(true);
@@ -11555,9 +11558,9 @@ impl App {
         self.optimistic_playing = Some((true, Instant::now()));
     }
 
-    /// Asks once per opening of the tab what Spotify suggests.
+    /// Asks once per opening of the panel what Spotify suggests.
     fn refresh_dj_suggestions(&mut self) {
-        if self.show_queue_panel && self.queue_tab == QueueTab::Dj && !self.dj.suggestions_asked {
+        if self.dj.open && !self.dj.suggestions_asked {
             self.dj.suggestions_asked = true;
             let track = self
                 .current_track_uri()
@@ -14419,26 +14422,28 @@ impl App {
                 {
                     self.load_recents(false);
                 }
-                self.refresh_dj_suggestions();
             }
             Action::ToggleDjPanel => {
+                self.dj.open = !self.dj.open;
                 self.dj.suggestions_asked = false;
-                if self.show_queue_panel && self.queue_tab == QueueTab::Dj {
-                    self.show_queue_panel = false;
-                } else {
-                    self.queue_tab = QueueTab::Dj;
-                    self.show_queue_panel = true;
-                    self.show_lyrics_panel = false;
-                    self.show_friends_panel = false;
+                if self.dj.open {
+                    self.show_devices = false;
                     self.refresh_dj_suggestions();
                 }
-                self.session_dirty = true;
             }
             Action::AskDj(text) => self.ask_dj(&text),
             Action::PlayDj => {
+                if !self.dj.thinking() {
+                    self.dj.pick();
+                }
                 self.play_request(PlayRequest::context(crate::made_for_you::DJ_URI), false)
             }
-            Action::ClearDjChat => self.dj.clear(),
+            Action::SkipDjSpeech => VOICE.skip(),
+            Action::MuteDj(mute) => {
+                self.settings.dj_skip_speech = mute;
+                VOICE.set_muted(mute);
+                self.mark_settings_dirty();
+            }
             Action::LoadMoreArtistAlbums(id) => {
                 let Some(page) = self.artist_pages.get_mut(&id) else {
                     return;
@@ -14591,6 +14596,7 @@ impl App {
             Action::ToggleDevicesPopup => {
                 self.show_devices = !self.show_devices;
                 if self.show_devices {
+                    self.dj.open = false;
                     self.refresh_devices();
                     // Receivers waiting on the network are invisible to the
                     // Web API, so look for them ourselves.
@@ -15979,10 +15985,11 @@ impl App {
             Some(held) if held.uri == now.uri => held,
             _ => {
                 // One skipped at once counts too: asking again is no wish for it.
-                if now.local
-                    && self.playing_context_uri().as_deref() == Some(crate::made_for_you::DJ_URI)
-                {
-                    self.dj.note_played(&now.uri, &now.title);
+                if self.playing_context_uri().as_deref() == Some(crate::made_for_you::DJ_URI) {
+                    self.dj.started();
+                    if now.local {
+                        self.dj.note_played(&now.uri, &now.title);
+                    }
                 }
                 self.listening = Some(Listening {
                     uri: now.uri.clone(),

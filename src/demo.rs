@@ -1457,18 +1457,18 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.show_queue_panel = true;
                 app.queue_tab = QueueTab::Recents;
             }
-            "dj" | "dj-chat" => {
-                app.show_queue_panel = true;
-                app.queue_tab = QueueTab::Dj;
+            "dj" | "dj-chat" | "dj-thinking" => {
+                app.dj.open = true;
+                if surface != "dj" {
+                    app.dj.ask("Calm music for coding", 0);
+                }
                 if surface == "dj-chat" {
                     use crate::dj::Message;
-                    app.dj.say(Message::Asked("Calm music for coding".into()));
                     app.dj.say(Message::Said(
                         "Late night, headphones on. Here is something soft to keep you in the \
                          flow, starting with Tycho."
                             .into(),
                     ));
-                    app.dj.ask("Now something with more energy", 0);
                 }
             }
             // Deterministic panel states for translation and layout reviews.
@@ -8586,13 +8586,13 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// The DJ tab takes a typed request on Enter, once, and shows it.
+    /// DJ's panel takes a typed request on Enter, once, and shows it.
     #[test]
-    fn a_request_typed_in_the_dj_tab_is_asked_on_enter() {
-        let (ctx, mut app) = accessible_app("dj-tab");
+    fn a_request_typed_to_dj_is_asked_on_enter() {
+        let (ctx, mut app) = accessible_app("dj-panel");
         app.backend.set_offline(true);
         app.apply(Action::ToggleDjPanel, &ctx);
-        assert!(app.show_queue_panel && app.queue_tab == QueueTab::Dj);
+        assert!(app.dj.open);
         frame(&ctx, &mut app);
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("dj-prompt")));
         frame(&ctx, &mut app);
@@ -8613,7 +8613,7 @@ mod tests {
             Some(&crate::dj::Message::Asked("quiet jazz".into()))
         );
         app.apply(Action::ToggleDjPanel, &ctx);
-        assert!(!app.show_queue_panel);
+        assert!(!app.dj.open);
         app.backend.shutdown();
     }
 

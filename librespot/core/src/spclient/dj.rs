@@ -366,9 +366,13 @@ fn fields(message: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, Error> {
     Ok(found)
 }
 
-/// A line's script without its markup.
+/// What DJ says before a track.
 fn spoken_line(track: &ContextTrack) -> Option<String> {
-    let ssml = track.metadata.get("narration.intro.ssml")?;
+    spoken_text(track.metadata.get("narration.intro.ssml")?)
+}
+
+/// A line's script without its markup.
+pub fn spoken_text(ssml: &str) -> Option<String> {
     let mut text = String::with_capacity(ssml.len());
     let mut tag = false;
     for c in ssml.chars() {

@@ -3,9 +3,17 @@
 //! friends); Spotify synthesizes it on request, and the line plays before or
 //! after its track, never over it.
 
-use std::{collections::HashMap, io::Cursor, time::Duration};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
-use librespot_core::Session;
+use librespot_core::{Session, spclient::dj::spoken_text};
 use symphonia::core::probe::Hint;
 
 use crate::{
@@ -16,6 +24,79 @@ use crate::{
 
 /// A track's `narration.*` metadata, as its context entry carries it.
 pub type Narration = HashMap<String, String>;
+
+/// What DJ is saying, for an interface to show and to cut short.
+pub struct Voice {
+    muted: AtomicBool,
+    skip: AtomicBool,
+    /// Loudness of the line's latest packet, 0 to 1, as the bits of an `f32`.
+    level: AtomicU32,
+    /// The words of the line being spoken.
+    line: Mutex<Option<String>>,
+}
+
+/// One for the process: a line is spoken by a decoder deep inside the player,
+/// and only one of them is heard at a time.
+pub static VOICE: Voice = Voice::new();
+
+impl Voice {
+    const fn new() -> Self {
+        Self {
+            muted: AtomicBool::new(false),
+            skip: AtomicBool::new(false),
+            level: AtomicU32::new(0),
+            line: Mutex::new(None),
+        }
+    }
+
+    /// Leaves out every line from now on, the one being spoken included.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Goes on to the music, if a line is being spoken.
+    pub fn skip(&self) {
+        self.skip.store(true, Ordering::Relaxed);
+    }
+
+    /// The line being spoken, if one is.
+    pub fn line(&self) -> Option<String> {
+        self.line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// How loud the line is right now, 0 to 1.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    fn begin(&self, text: &str) {
+        // A skip asked for before this line was meant for another one.
+        self.skip.store(false, Ordering::Relaxed);
+        *self.line.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.into());
+    }
+
+    fn hear(&self, samples: &[f64]) {
+        let energy = samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64;
+        let level = (energy.sqrt() * 5.0).min(1.0) as f32;
+        self.level.store(level.to_bits(), Ordering::Relaxed);
+    }
+
+    fn end(&self) {
+        self.level.store(0, Ordering::Relaxed);
+        *self.line.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn interrupted(&self) -> bool {
+        self.muted() || self.skip.load(Ordering::Relaxed)
+    }
+}
 
 /// Bounds synthesis plus download. The line is a nicety; the track must not
 /// wait on it indefinitely.
@@ -40,6 +121,10 @@ pub(crate) async fn narrate(
     track_factor: f64,
     track: Box<dyn AudioDecoder + Send>,
 ) -> Box<dyn AudioDecoder + Send> {
+    // Nothing to fetch, or to wait for, when nobody wants to hear it.
+    if VOICE.muted() {
+        return track;
+    }
     // Resuming mid-track skips the introduction; it belongs to the start.
     // Otherwise the in-sequence intro, or the `jump` line when that is all there is.
     // Telling a skip to this track apart would need spirc to say how it got here.
@@ -69,6 +154,8 @@ pub(crate) async fn narrate(
         track_done: false,
         outro,
         end_ms: position_ms,
+        voice: &VOICE,
+        speaking: false,
     })
 }
 
@@ -131,6 +218,7 @@ async fn line(
     Some(Line {
         decoder: Box::new(decoder),
         gain,
+        text: spoken_text(field("ssml")).unwrap_or_default(),
     })
 }
 
@@ -148,6 +236,7 @@ fn line_factor(config: &PlayerConfig, loudness: f64, true_peak: f64) -> f64 {
 struct Line {
     decoder: Box<dyn AudioDecoder + Send>,
     gain: f64,
+    text: String,
 }
 
 impl Line {
@@ -177,12 +266,56 @@ struct Narrated {
     track_done: bool,
     outro: Option<Line>,
     end_ms: u32,
+    voice: &'static Voice,
+    /// `voice` tells of a line of this track.
+    speaking: bool,
+}
+
+impl Narrated {
+    /// The next packet of a line, which is over once it has none.
+    fn speak(&mut self, mut line: Line) -> Option<(Line, AudioPacket)> {
+        if !self.speaking {
+            self.voice.begin(&line.text);
+            self.speaking = true;
+        }
+        let packet = if self.voice.interrupted() {
+            None
+        } else {
+            line.next()
+        };
+        match packet {
+            Some(packet) => {
+                if let AudioPacket::Samples(samples) = &packet {
+                    self.voice.hear(samples);
+                }
+                Some((line, packet))
+            }
+            None => {
+                self.hush();
+                None
+            }
+        }
+    }
+
+    fn hush(&mut self) {
+        if std::mem::take(&mut self.speaking) {
+            self.voice.end();
+        }
+    }
+}
+
+/// Another track chosen mid-line leaves the line unfinished.
+impl Drop for Narrated {
+    fn drop(&mut self) {
+        self.hush();
+    }
 }
 
 impl AudioDecoder for Narrated {
     /// Seeking means the listener wants the music, so an introduction still
     /// playing is abandoned. The closing remark stays: it follows the end.
     fn seek(&mut self, position_ms: u32) -> Result<u32, crate::decoder::DecoderError> {
+        self.hush();
         self.intro = None;
         self.track_done = false;
         self.track.seek(position_ms)
@@ -194,11 +327,11 @@ impl AudioDecoder for Narrated {
             skipped: false,
         };
 
-        if let Some(intro) = &mut self.intro {
-            match intro.next() {
-                Some(packet) => return Ok(Some((at(self.end_ms), packet))),
-                None => self.intro = None,
-            }
+        if let Some(intro) = self.intro.take()
+            && let Some((intro, packet)) = self.speak(intro)
+        {
+            self.intro = Some(intro);
+            return Ok(Some((at(self.end_ms), packet)));
         }
         if !self.track_done {
             match self.track.next_packet()? {
@@ -209,11 +342,11 @@ impl AudioDecoder for Narrated {
                 None => self.track_done = true,
             }
         }
-        if let Some(outro) = &mut self.outro {
-            match outro.next() {
-                Some(packet) => return Ok(Some((at(self.end_ms), packet))),
-                None => self.outro = None,
-            }
+        if let Some(outro) = self.outro.take()
+            && let Some((outro, packet)) = self.speak(outro)
+        {
+            self.outro = Some(outro);
+            return Ok(Some((at(self.end_ms), packet)));
         }
         Ok(None)
     }
@@ -263,6 +396,8 @@ mod tests {
             track_done: false,
             outro: None,
             end_ms: 0,
+            voice: voice(),
+            speaking: false,
         };
         assert_eq!(drain(&mut narrated), [0, 10, 20]);
     }
@@ -271,7 +406,60 @@ mod tests {
         Some(Line {
             decoder: Box::new(Fake { next: 0, n }),
             gain: 0.5,
+            text: "Hello".into(),
         })
+    }
+
+    /// Tests run side by side, so each has a voice of its own.
+    fn voice() -> &'static Voice {
+        Box::leak(Box::new(Voice::new()))
+    }
+
+    #[test]
+    fn a_skipped_line_gives_way_to_the_music() {
+        let voice = voice();
+        let mut narrated = Narrated {
+            intro: line(5),
+            track: Box::new(Fake { next: 0, n: 2 }),
+            track_done: false,
+            outro: line(1),
+            end_ms: 0,
+            voice,
+            speaking: false,
+        };
+        // Pressed before anything is said, it skips nothing.
+        voice.skip();
+        narrated.next_packet().unwrap();
+        assert_eq!(voice.line().as_deref(), Some("Hello"));
+        assert!(voice.level() > 0.0);
+        voice.skip();
+        assert_eq!(drain(&mut narrated), [0, 10, 10], "the outro is still said");
+        assert_eq!(voice.line(), None);
+        assert_eq!(voice.level(), 0.0);
+    }
+
+    #[test]
+    fn a_muted_dj_and_a_dropped_track_leave_no_line_behind() {
+        let voice = voice();
+        let narrated = || Narrated {
+            intro: line(5),
+            track: Box::new(Fake { next: 0, n: 2 }),
+            track_done: false,
+            outro: line(1),
+            end_ms: 0,
+            voice,
+            speaking: false,
+        };
+        let mut dropped = narrated();
+        dropped.next_packet().unwrap();
+        // A track loaded ahead says nothing yet, so it silences nobody.
+        drop(narrated());
+        assert!(voice.line().is_some());
+        drop(dropped);
+        assert_eq!(voice.line(), None);
+        voice.set_muted(true);
+        assert_eq!(drain(&mut narrated()), [0, 10]);
+        assert_eq!(voice.line(), None);
     }
 
     #[test]
@@ -282,6 +470,8 @@ mod tests {
             track_done: false,
             outro: line(2),
             end_ms: 0,
+            voice: voice(),
+            speaking: false,
         };
         let packets: Vec<_> = std::iter::from_fn(|| narrated.next_packet().unwrap())
             .map(|(position, packet)| (position.position_ms, packet.samples().unwrap()[0]))
@@ -308,6 +498,8 @@ mod tests {
             track_done: false,
             outro: line(1),
             end_ms: 0,
+            voice: voice(),
+            speaking: false,
         };
         narrated.next_packet().unwrap();
         narrated.seek(30).unwrap();
@@ -322,6 +514,8 @@ mod tests {
             track_done: false,
             outro: None,
             end_ms: 0,
+            voice: voice(),
+            speaking: false,
         };
         assert_eq!(drain(&mut narrated), [0, 10, 20, 30, 40]);
         narrated.seek(20).unwrap();

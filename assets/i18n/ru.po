@@ -4861,44 +4861,72 @@ msgstr "Без потерь"
 #~ "компьютере. Воспроизводятся только файлы 44,1 кГц."
 
 #: src/ui/dj.rs
-msgid "DJ"
-msgstr "DJ"
+msgid "Spotify DJ"
+msgstr "Spotify DJ"
 
 #: src/ui/dj.rs
-msgid "Ask DJ"
-msgstr "Спросить DJ"
+msgid "Collapse DJ"
+msgstr "Свернуть DJ"
 
 #: src/ui/dj.rs
-msgid "Ask DJ for anything"
-msgstr "Попросите DJ о чём угодно"
+msgid "Auto-skip voice"
+msgstr "Автопропуск голоса"
 
 #: src/ui/dj.rs
-msgid "Send"
-msgstr "Отправить"
+msgid "DJ X here. What can I play for you?"
+msgstr "DJ X на связи. Что включить для вас?"
 
 #: src/ui/dj.rs
 msgid "Let DJ pick"
-msgstr "Пусть выберет DJ"
+msgstr "Пусть DJ выберет"
 
 #: src/ui/dj.rs
-msgid "Clear chat"
-msgstr "Очистить чат"
+msgid "Skip speech"
+msgstr "Пропустить реплику"
 
 #: src/ui/dj.rs
-msgid "DJ is picking songs…"
-msgstr "DJ подбирает треки…"
+msgid "More requests"
+msgstr "Другие запросы"
 
 #: src/ui/dj.rs
-msgid "Here you go."
-msgstr "Готово, включаю."
+msgid "Ask DJ for music…"
+msgstr "Попросите DJ включить музыку…"
+
+#: src/ui/dj.rs
+msgid "Send request"
+msgstr "Отправить запрос"
+
+#: src/ui/dj.rs
+msgid "Request sent"
+msgstr "Запрос отправлен"
+
+#: src/ui/dj.rs
+msgid "DJ is choosing music"
+msgstr "DJ подбирает музыку"
+
+#: src/ui/dj.rs
+msgid "Music selected"
+msgstr "Музыка подобрана"
+
+#: src/ui/dj.rs
+msgid "Thinking…"
+msgstr "Думает…"
+
+#: src/ui/dj.rs
+msgid "Thought for"
+msgstr "Думал"
+
+#: src/ui/dj.rs
+msgid "{seconds}s"
+msgstr "{seconds} с"
+
+#: src/ui/dj.rs
+msgid "Your set is ready."
+msgstr "Ваш сет готов."
 
 #: src/ui/dj.rs
 msgid "You picked something else, so DJ left it playing."
 msgstr "Вы включили что-то другое, и DJ не стал это прерывать."
-
-#: src/ui/dj.rs
-msgid "Tell DJ what you feel like hearing: a mood, a genre, an artist, or what you are doing."
-msgstr "Скажите DJ, что хочется послушать: настроение, жанр, исполнителя или чем вы заняты."
 
 #: src/ui/dj.rs
 msgid "DJ needs playback on this computer, and it isn't connected."

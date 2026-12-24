@@ -275,6 +275,8 @@ pub struct Settings {
     pub normalisation: bool,
     pub autoplay: bool,
     pub gapless: bool,
+    /// Leave out what Spotify's DJ says between songs.
+    pub dj_skip_speech: bool,
     /// The output local playback uses: the id of a device
     /// `fastframe_audio::output_devices` lists, or `None` for the system
     /// default. Files from 0.13.3 and earlier may hold a device's name instead; see
@@ -511,6 +513,7 @@ impl Default for Settings {
             normalisation: false,
             autoplay: true,
             gapless: true,
+            dj_skip_speech: false,
             audio_device: None,
             local_files_folder: None,
             audio_buffer_ms: default_buffer_ms(),

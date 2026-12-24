@@ -5,7 +5,7 @@ use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, Vec2, 
 
 use crate::app::{App, NowPlaying};
 use crate::i18n::gettext;
-use crate::model::{Action, DragTrack, Page, QueueTab};
+use crate::model::{Action, DragTrack, Page};
 use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
 use crate::util;
@@ -1087,8 +1087,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     if devices.clicked() {
         app.actions.push(Action::ToggleDevicesPopup);
     }
-    let dj_open = app.show_queue_panel && app.queue_tab == QueueTab::Dj;
-    let queue_open = (app.show_queue_panel && !dj_open) || matches!(app.page(), Page::Queue);
+    let queue_open = app.show_queue_panel || matches!(app.page(), Page::Queue);
     let queue_button = theme::icon_button(
         ui,
         Icon::ListVideo,
@@ -1152,22 +1151,8 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         app.actions.push(Action::ToggleFriendsPanel);
     }
     let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
-    if left - transport_right >= TRANSPORT_GAP
-        && theme::icon_button(
-            ui,
-            Icon::Sparkles,
-            18.0,
-            if dj_open || super::dj::playing(app) {
-                palette.accent
-            } else {
-                palette.secondary
-            },
-            palette.text,
-            &gettext(app.locale, "Ask DJ"),
-        )
-        .clicked()
-    {
-        app.actions.push(Action::ToggleDjPanel);
+    if left - transport_right >= TRANSPORT_GAP {
+        super::dj::button(app, ui);
     }
     stream_badge(app, ui, now, transport_right);
 }
