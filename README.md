@@ -19,6 +19,38 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1ed760" alt="MIT license"></a>
 </p>
 
+> [!NOTE]
+> **This is an unofficial fork** of [crmne/spotifast](https://github.com/crmne/spotifast).
+> For downloads, help and bug reports of Spotifast itself, go there.
+> The fork lives on the `dj` branch, on top of 0.18.0, and adds:
+>
+> - **Spotify DJ:** it plays with its voice, takes typed requests, and has a panel that grows out of an orb in the player bar.
+> - **Mixed tracks:** the next track comes in over the end of the last one, on the beat when the tempos allow. DJ talks over both.
+> - **Lyrics word by word,** with the word times [LRCLIB](https://lrclib.net) has.
+> - **A reworked sidebar and library,** and a window the desktop can show through.
+>
+> The DJ panel, the word times and the mixing follow [Rustify](https://github.com/Davidonchik/rustify) (MIT).
+> The sidebar, library and transparency changes come from [Kalkaro/nixos-dots](https://github.com/Kalkaro/nixos-dots).
+> DJ playback in librespot is based on work by School-User, proposed to [librespot](https://github.com/librespot-org/librespot).
+>
+> DJ requests and beats use parts of Spotify that are not documented, and may stop working.
+
+<details>
+<summary>Updating the fork</summary>
+
+`main` follows upstream. `librespot/` is a git subtree of [crmne/librespot](https://github.com/crmne/librespot).
+
+```bash
+git fetch upstream --tags
+git merge v0.19.0
+# When upstream moved to another librespot revision, take that one too:
+git subtree pull --prefix=librespot https://github.com/crmne/librespot <rev> --squash
+```
+
+Keep the `path = "librespot/..."` lines in `Cargo.toml`, then run `cargo check` to update `Cargo.lock`.
+
+</details>
+
 Spotifast is a Spotify client written in Rust with
 [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev), the
 framework behind a family of native desktop apps. It plays music through
