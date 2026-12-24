@@ -315,6 +315,8 @@ pub enum PlayerCommand {
     Shuffle(bool),
     Repeat(RepeatMode),
     Load(LoadSpec),
+    /// Play a set DJ put together for a request.
+    LoadDjSet(Box<librespot_protocol::context::Context>),
     /// Take over the active Connect session, including its queue and position.
     Transfer,
 }
@@ -1030,7 +1032,10 @@ impl Engine {
     }
 
     pub fn command(&self, command: PlayerCommand) -> Result<()> {
-        if matches!(command, PlayerCommand::Load(_) | PlayerCommand::Transfer) {
+        if matches!(
+            command,
+            PlayerCommand::Load(_) | PlayerCommand::LoadDjSet(_) | PlayerCommand::Transfer
+        ) {
             // Something else chosen replaces the song a dropped session left.
             self.stop_carrying();
         }
@@ -1117,6 +1122,17 @@ impl Engine {
                 spirc.activate()?;
                 spirc.load(request)?;
             }
+            PlayerCommand::LoadDjSet(context) => {
+                // Neither shuffled nor repeated: DJ's lines belong to the
+                // songs they come before, and the set goes on by itself.
+                let options = LoadRequestOptions {
+                    start_playing: true,
+                    context_options: Some(LoadContextOptions::Options(Options::default())),
+                    ..Default::default()
+                };
+                spirc.activate()?;
+                spirc.load(LoadRequest::from_context(*context, options))?;
+            }
         }
         Ok(())
     }
@@ -1166,7 +1182,10 @@ fn command_interrupts_audio(state: &LocalState, command: &PlayerCommand) -> bool
     state.playback == Playback::Playing
         && matches!(
             command,
-            PlayerCommand::Next | PlayerCommand::Previous | PlayerCommand::Load(_)
+            PlayerCommand::Next
+                | PlayerCommand::Previous
+                | PlayerCommand::Load(_)
+                | PlayerCommand::LoadDjSet(_)
         )
 }
 

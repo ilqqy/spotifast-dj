@@ -1457,6 +1457,20 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.show_queue_panel = true;
                 app.queue_tab = QueueTab::Recents;
             }
+            "dj" | "dj-chat" => {
+                app.show_queue_panel = true;
+                app.queue_tab = QueueTab::Dj;
+                if surface == "dj-chat" {
+                    use crate::dj::Message;
+                    app.dj.say(Message::Asked("Calm music for coding".into()));
+                    app.dj.say(Message::Said(
+                        "Late night, headphones on. Here is something soft to keep you in the \
+                         flow, starting with Tycho."
+                            .into(),
+                    ));
+                    app.dj.ask("Now something with more energy", 0);
+                }
+            }
             // Deterministic panel states for translation and layout reviews.
             "queue-empty" | "queue-loading" | "queue-error" => {
                 app.show_queue_panel = true;
@@ -8569,6 +8583,37 @@ mod tests {
                 assert!(!app.winamp.time_remaining);
             }
         }
+        app.backend.shutdown();
+    }
+
+    /// The DJ tab takes a typed request on Enter, once, and shows it.
+    #[test]
+    fn a_request_typed_in_the_dj_tab_is_asked_on_enter() {
+        let (ctx, mut app) = accessible_app("dj-tab");
+        app.backend.set_offline(true);
+        app.apply(Action::ToggleDjPanel, &ctx);
+        assert!(app.show_queue_panel && app.queue_tab == QueueTab::Dj);
+        frame(&ctx, &mut app);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("dj-prompt")));
+        frame(&ctx, &mut app);
+        frame_events(&ctx, &mut app, vec![egui::Event::Text("quiet jazz".into())]);
+        assert_eq!(app.dj.draft, "quiet jazz");
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_events(&ctx, &mut app, vec![enter(true)]);
+        frame_events(&ctx, &mut app, vec![enter(false)]);
+        assert!(app.dj.draft.is_empty());
+        assert_eq!(
+            app.dj.messages.first(),
+            Some(&crate::dj::Message::Asked("quiet jazz".into()))
+        );
+        app.apply(Action::ToggleDjPanel, &ctx);
+        assert!(!app.show_queue_panel);
         app.backend.shutdown();
     }
 

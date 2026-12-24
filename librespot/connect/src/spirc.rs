@@ -1915,6 +1915,14 @@ impl SpircTask {
                     .await?
             }
             PlayContext::Tracks(tracks) => self.load_context_from_tracks(tracks)?,
+            PlayContext::Resolved(context) => {
+                // A page the previous context still waits for must not follow this one.
+                self.context_resolver.clear();
+                let _ = self
+                    .connect_state
+                    .update_context(*context, ContextType::Default)?;
+                self.emit_set_queue_event();
+            }
         }
 
         let cmd_options = cmd.options;

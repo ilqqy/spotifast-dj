@@ -750,6 +750,9 @@ pub fn autostart() -> fastframe_autostart::Autostart {
     fastframe_autostart::Autostart::new("spotifast", "Spotifast")
 }
 
+/// DJ takes several seconds to think; past this it has given up.
+const DJ_TIMEOUT: Duration = Duration::from_secs(40);
+
 pub enum Command {
     Soloist {
         enabled: bool,
@@ -911,6 +914,17 @@ pub enum Command {
     },
     /// The words of a track, from LRCLIB.
     Lyrics(Box<LyricsRequest>),
+    /// Ask Spotify's DJ for music.
+    AskDj {
+        request: u64,
+        prompt: String,
+        /// Songs the answer should not open with, by URI.
+        played: Vec<String>,
+    },
+    /// What Spotify suggests asking DJ, given the song playing.
+    DjSuggestions {
+        track: Option<String>,
+    },
     /// The account's playlist tree, folders and all, from the session.
     Rootlist {
         import_pins: bool,
@@ -1127,6 +1141,12 @@ pub enum Event {
         manual: bool,
         result: Result<Option<crate::updates::Release>, String>,
     },
+    /// DJ's answer to a request.
+    DjAnswer {
+        request: u64,
+        result: Result<Box<librespot_core::spclient::dj::DjSet>, crate::dj::Failure>,
+    },
+    DjSuggestions(Vec<String>),
     /// Track lyrics, or `None` when unavailable.
     Lyrics {
         uri: String,
@@ -2560,7 +2580,10 @@ impl Worker {
                 }
                 Command::ApplyProxy { request, config } => self.change_proxy(request, config, None),
                 Command::Player(command) => {
-                    if matches!(&command, PlayerCommand::Load(_)) {
+                    if matches!(
+                        &command,
+                        PlayerCommand::Load(_) | PlayerCommand::LoadDjSet(_)
+                    ) {
                         self.resume = None;
                     }
                     match &self.engine {
@@ -2580,7 +2603,10 @@ impl Worker {
                         None if command == PlayerCommand::Toggle
                             && self.kept_player.as_ref().is_some_and(KeptPlayer::toggle) => {}
                         None => {
-                            if matches!(&command, PlayerCommand::Load(_)) {
+                            if matches!(
+                                &command,
+                                PlayerCommand::Load(_) | PlayerCommand::LoadDjSet(_)
+                            ) {
                                 // Something else chosen: the old song stops.
                                 self.stop_kept_player();
                             }
@@ -2856,6 +2882,12 @@ impl Worker {
                     });
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
+                Command::AskDj {
+                    request,
+                    prompt,
+                    played,
+                } => self.ask_dj(request, prompt, played),
+                Command::DjSuggestions { track } => self.fetch_dj_suggestions(track),
                 Command::Rootlist { import_pins } => self.fetch_rootlist(import_pins),
                 Command::RootlistFinished { generation, result } => {
                     self.on_rootlist_finished(generation, result);
@@ -4960,6 +4992,54 @@ impl Worker {
             result,
         });
         self.start_album_type_lookup();
+    }
+
+    fn ask_dj(&self, request: u64, prompt: String, played: Vec<String>) {
+        let Some(engine) = self.engine.clone() else {
+            self.emit(Event::DjAnswer {
+                request,
+                result: Err(crate::dj::Failure::NotConnected),
+            });
+            return;
+        };
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let spclient = engine.session().spclient();
+            let answer =
+                tokio::time::timeout(DJ_TIMEOUT, spclient.dj_request(&prompt, &played)).await;
+            let result = match answer {
+                Ok(Ok(set)) => Ok(Box::new(set)),
+                Ok(Err(error)) => {
+                    log::warn!("DJ request failed: {error}");
+                    Err(error.kind.into())
+                }
+                Err(_) => Err(crate::dj::Failure::TimedOut),
+            };
+            let _ = events.send(Event::DjAnswer { request, result });
+            waker.wake();
+        });
+    }
+
+    /// Suggestions only decorate the panel, so a failure is not shown.
+    fn fetch_dj_suggestions(&self, track: Option<String>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let spclient = engine.session().spclient();
+            match tokio::time::timeout(DJ_TIMEOUT, spclient.dj_suggestions(track.as_deref())).await
+            {
+                Ok(Ok(suggestions)) => {
+                    let _ = events.send(Event::DjSuggestions(suggestions));
+                    waker.wake();
+                }
+                Ok(Err(error)) => log::debug!("DJ suggestions unavailable: {error}"),
+                Err(_) => log::debug!("DJ suggestions timed out"),
+            }
+        });
     }
 
     fn fetch_lyrics(&self, request: LyricsRequest) {

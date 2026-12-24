@@ -4860,6 +4860,66 @@ msgstr "Без потерь"
 #~ "Воспроизводи локальные файлы из своих плейлистов из папки на этом "
 #~ "компьютере. Воспроизводятся только файлы 44,1 кГц."
 
+#: src/ui/dj.rs
+msgid "DJ"
+msgstr "DJ"
+
+#: src/ui/dj.rs
+msgid "Ask DJ"
+msgstr "Спросить DJ"
+
+#: src/ui/dj.rs
+msgid "Ask DJ for anything"
+msgstr "Попросите DJ о чём угодно"
+
+#: src/ui/dj.rs
+msgid "Send"
+msgstr "Отправить"
+
+#: src/ui/dj.rs
+msgid "Let DJ pick"
+msgstr "Пусть выберет DJ"
+
+#: src/ui/dj.rs
+msgid "Clear chat"
+msgstr "Очистить чат"
+
+#: src/ui/dj.rs
+msgid "DJ is picking songs…"
+msgstr "DJ подбирает треки…"
+
+#: src/ui/dj.rs
+msgid "Here you go."
+msgstr "Готово, включаю."
+
+#: src/ui/dj.rs
+msgid "You picked something else, so DJ left it playing."
+msgstr "Вы включили что-то другое, и DJ не стал это прерывать."
+
+#: src/ui/dj.rs
+msgid "Tell DJ what you feel like hearing: a mood, a genre, an artist, or what you are doing."
+msgstr "Скажите DJ, что хочется послушать: настроение, жанр, исполнителя или чем вы заняты."
+
+#: src/ui/dj.rs
+msgid "DJ needs playback on this computer, and it isn't connected."
+msgstr "DJ играет на этом компьютере, а воспроизведение здесь не подключено."
+
+#: src/ui/dj.rs
+msgid "Spotify doesn't offer DJ requests to this account."
+msgstr "Spotify не даёт этому аккаунту отправлять запросы DJ."
+
+#: src/ui/dj.rs
+msgid "DJ found nothing for that. Try other words."
+msgstr "DJ ничего не нашёл. Попробуйте сказать иначе."
+
+#: src/ui/dj.rs
+msgid "DJ took too long to answer. Try again."
+msgstr "DJ слишком долго не отвечал. Попробуйте ещё раз."
+
+#: src/ui/dj.rs
+msgid "DJ couldn't take the request. Try again."
+msgstr "DJ не смог принять запрос. Попробуйте ещё раз."
+
 #~ msgid "PulseAudio also covers PipeWire. Rodio talks to ALSA directly."
 #~ msgstr "PulseAudio работает и с PipeWire. Rodio обращается к ALSA напрямую."
 

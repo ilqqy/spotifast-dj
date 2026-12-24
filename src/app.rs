@@ -673,6 +673,7 @@ pub struct App {
     pub recents_view: std::sync::Arc<[crate::api::models::PlayHistory]>,
     pub recents_generation: u64,
     pub queue_tab: QueueTab,
+    pub dj: crate::dj::Chat,
     pub search: SearchState,
     pub playlist_pages: HashMap<String, PlaylistPage>,
     pub library_playlists: HashMap<String, (u64, Loadable<Playlist>)>,
@@ -1481,6 +1482,7 @@ impl App {
                 .as_deref()
                 .and_then(QueueTab::decode)
                 .unwrap_or_default(),
+            dj: Default::default(),
             search: SearchState::default(),
             playlist_pages: HashMap::new(),
             library_playlists: HashMap::new(),
@@ -3290,6 +3292,8 @@ impl App {
                     }
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
+                Event::DjAnswer { request, result } => self.receive_dj_answer(request, result),
+                Event::DjSuggestions(suggestions) => self.dj.suggestions = suggestions,
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
                         self.lyrics = match result {
@@ -6911,7 +6915,8 @@ impl App {
             .retain(|id, _| contexts.contains(&format!("spotify:album:{id}")));
         self.library_artists
             .retain(|id, _| contexts.contains(&format!("spotify:artist:{id}")));
-        self.library_context_retry.retain(|uri, _| contexts.contains(uri));
+        self.library_context_retry
+            .retain(|uri, _| contexts.contains(uri));
         match page {
             Page::Playlist(id) => {
                 let uri = format!("spotify:playlist:{id}");
@@ -6972,7 +6977,8 @@ impl App {
             .map_or(LIBRARY_CONTEXT_RETRY, |(_, wait)| {
                 (*wait * 2).min(LIBRARY_CONTEXT_RETRY_MAX)
             });
-        self.library_context_retry.insert(uri, (Instant::now() + wait, wait));
+        self.library_context_retry
+            .insert(uri, (Instant::now() + wait, wait));
     }
 
     pub fn ensure_loaded(&mut self, page: Page) {
@@ -11492,6 +11498,74 @@ impl App {
             && matches!(self.auth, AuthStatus::Starting | AuthStatus::Connecting))
     }
 
+    fn ask_dj(&mut self, text: &str) {
+        // Asking is a playback choice: it outranks a play-search in flight,
+        // and anything played while DJ thinks outranks it in turn.
+        if self.dj.waiting() {
+            return;
+        }
+        self.supersede_play_search();
+        if let Some((request, prompt)) = self.dj.ask(text, self.play_search_serial) {
+            let played = self.dj.played_before(&prompt);
+            self.backend.send(Command::AskDj {
+                request,
+                prompt,
+                played,
+            });
+        }
+    }
+
+    fn receive_dj_answer(
+        &mut self,
+        request: u64,
+        result: Result<Box<librespot_core::spclient::dj::DjSet>, crate::dj::Failure>,
+    ) {
+        use crate::dj::Message;
+        let Some(wanted) = self.dj.answered(request, self.play_search_serial) else {
+            return;
+        };
+        let set = match result {
+            Ok(set) => *set,
+            Err(failure) => return self.dj.say(Message::Failed(failure)),
+        };
+        if !wanted {
+            return self.dj.say(Message::Superseded);
+        }
+        self.dj
+            .say(set.line.map_or(Message::Playing, Message::Said));
+        self.supersede_play_search();
+        self.liked_play_wait = None;
+        self.played_row = None;
+        self.queued_play = None;
+        self.intent_track = None;
+        self.local_list = None;
+        self.queue_shuffle_pending = None;
+        let dj = crate::made_for_you::DJ_URI;
+        self.set_play_pending(vec![dj.to_string()]);
+        self.note_recent_play(Some(dj), None);
+        self.assumed_context = Some(AssumedContext {
+            uri: dj.to_string(),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        self.queue_start_pending = Some(Target::Local);
+        // DJ answers through this computer's session, so it plays here.
+        self.backend
+            .player(PlayerCommand::LoadDjSet(Box::new(set.context)));
+        self.optimistic_playing = Some((true, Instant::now()));
+    }
+
+    /// Asks once per opening of the tab what Spotify suggests.
+    fn refresh_dj_suggestions(&mut self) {
+        if self.show_queue_panel && self.queue_tab == QueueTab::Dj && !self.dj.suggestions_asked {
+            self.dj.suggestions_asked = true;
+            let track = self
+                .current_track_uri()
+                .filter(|uri| uri.starts_with("spotify:track:"));
+            self.backend.send(Command::DjSuggestions { track });
+        }
+    }
+
     fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {
         // Whatever starts now replaces a play still waiting for Liked Songs.
         self.liked_play_wait = None;
@@ -11516,7 +11590,9 @@ impl App {
         // shuffle preference is kept for whatever plays next.
         let dj = request.context_uri.as_deref() == Some(crate::made_for_you::DJ_URI);
         let shuffle = (shuffle_first || self.shuffle_wanted) && !dj;
-        if request.offset_uri.is_none()
+        // Nor is DJ given a first song: without one librespot asks for a new set.
+        if !dj
+            && request.offset_uri.is_none()
             && request.offset_position.is_none()
             && request.uris.is_empty()
             && let Some(context) = request.context_uri.as_deref()
@@ -14343,7 +14419,26 @@ impl App {
                 {
                     self.load_recents(false);
                 }
+                self.refresh_dj_suggestions();
             }
+            Action::ToggleDjPanel => {
+                self.dj.suggestions_asked = false;
+                if self.show_queue_panel && self.queue_tab == QueueTab::Dj {
+                    self.show_queue_panel = false;
+                } else {
+                    self.queue_tab = QueueTab::Dj;
+                    self.show_queue_panel = true;
+                    self.show_lyrics_panel = false;
+                    self.show_friends_panel = false;
+                    self.refresh_dj_suggestions();
+                }
+                self.session_dirty = true;
+            }
+            Action::AskDj(text) => self.ask_dj(&text),
+            Action::PlayDj => {
+                self.play_request(PlayRequest::context(crate::made_for_you::DJ_URI), false)
+            }
+            Action::ClearDjChat => self.dj.clear(),
             Action::LoadMoreArtistAlbums(id) => {
                 let Some(page) = self.artist_pages.get_mut(&id) else {
                     return;
@@ -14408,6 +14503,7 @@ impl App {
             }
             Action::SignOut => {
                 self.backend.send(Command::SignOut);
+                self.dj.clear();
                 self.show_friends_panel = false;
                 self.history = vec![Page::Home];
                 self.history_index = 0;
@@ -15882,6 +15978,12 @@ impl App {
         let listening = match &mut self.listening {
             Some(held) if held.uri == now.uri => held,
             _ => {
+                // One skipped at once counts too: asking again is no wish for it.
+                if now.local
+                    && self.playing_context_uri().as_deref() == Some(crate::made_for_you::DJ_URI)
+                {
+                    self.dj.note_played(&now.uri, &now.title);
+                }
                 self.listening = Some(Listening {
                     uri: now.uri.clone(),
                     listened: std::time::Duration::ZERO,
@@ -26282,7 +26384,10 @@ mod tests {
                 ..Default::default()
             }),
         });
-        assert_eq!(app.library_albums["flaky"].get().unwrap().name, "Back again");
+        assert_eq!(
+            app.library_albums["flaky"].get().unwrap().name,
+            "Back again"
+        );
         assert!(!app.library_context_retry.contains_key(uri));
         app.backend.shutdown();
     }
@@ -30526,6 +30631,83 @@ mod tests {
         );
         app.local_ready = true;
         app
+    }
+
+    /// A song counts as played by DJ when DJ plays it, not when a playlist does.
+    #[test]
+    fn songs_dj_plays_are_noted_for_the_next_request() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.remote = None;
+        app.selected_device = None;
+        let playing = |id: &str, title: &str| LocalState {
+            connected: true,
+            track: Some(crate::player::LocalTrack {
+                uri: format!("spotify:track:{id}"),
+                title: title.into(),
+                duration_ms: 100_000,
+                ..Default::default()
+            }),
+            playback: Playback::Playing,
+            ..Default::default()
+        };
+        app.local = playing("own", "Own");
+        app.note_listening();
+        assert!(app.dj.played_before("something new").is_empty());
+
+        app.ask_dj("something new");
+        app.receive_dj_answer(
+            1,
+            Ok(Box::new(librespot_core::spclient::dj::DjSet {
+                context: Default::default(),
+                line: None,
+            })),
+        );
+        app.local = playing("lu", "Lu");
+        app.note_listening();
+        app.note_listening();
+        assert_eq!(app.dj.played_before("something new"), ["spotify:track:lu"]);
+        assert!(app.dj.played_before("play lu").is_empty());
+        app.backend.shutdown();
+    }
+
+    /// DJ's set plays when it arrives, unless something else was chosen
+    /// while DJ was thinking.
+    #[test]
+    fn a_dj_answer_plays_only_while_it_is_still_wanted() {
+        use crate::dj::Message;
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let set = || {
+            Ok(Box::new(librespot_core::spclient::dj::DjSet {
+                context: Default::default(),
+                line: Some("Here is some jazz".into()),
+            }))
+        };
+
+        app.ask_dj("jazz");
+        app.receive_dj_answer(1, set());
+        assert!(matches!(
+            app.backend.take_player_commands()[..],
+            [PlayerCommand::LoadDjSet(_)]
+        ));
+        assert_eq!(
+            app.dj.messages.last(),
+            Some(&Message::Said("Here is some jazz".into()))
+        );
+        assert_eq!(
+            app.playing_context_uri().as_deref(),
+            Some(crate::made_for_you::DJ_URI)
+        );
+
+        app.ask_dj("rock");
+        app.apply(Action::PlayDj, &ctx);
+        app.backend.take_player_commands();
+        app.receive_dj_answer(2, set());
+        assert!(app.backend.take_player_commands().is_empty());
+        assert_eq!(app.dj.messages.last(), Some(&Message::Superseded));
+        app.backend.shutdown();
     }
 
     /// Settings takes Spotifast out of the Dock only while its menu-bar

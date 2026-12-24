@@ -1,5 +1,6 @@
 use crate::{
-    core::dealer::protocol::SkipTo, protocol::context_player_options::ContextPlayerOptionOverrides,
+    core::dealer::protocol::SkipTo,
+    protocol::{context::Context, context_player_options::ContextPlayerOptionOverrides},
 };
 
 use std::ops::Deref;
@@ -23,6 +24,8 @@ impl Deref for LoadRequest {
 pub(super) enum PlayContext {
     Uri(String),
     Tracks(Vec<String>),
+    /// A context resolved by the caller, such as the answer to a DJ request.
+    Resolved(Box<Context>),
 }
 
 /// The parameters for creating a load request
@@ -103,6 +106,15 @@ impl LoadRequest {
     pub fn from_tracks(tracks: Vec<String>, options: LoadRequestOptions) -> Self {
         Self {
             context: PlayContext::Tracks(tracks),
+            options,
+        }
+    }
+
+    /// Create a load request from a `context` that needs no resolving: its
+    /// first page has the tracks, and may name the page that follows it.
+    pub fn from_context(context: Context, options: LoadRequestOptions) -> Self {
+        Self {
+            context: PlayContext::Resolved(Box::new(context)),
             options,
         }
     }

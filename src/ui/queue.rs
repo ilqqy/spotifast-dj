@@ -78,6 +78,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                     &[
                         (QueueTab::Queue, &gettext(app.locale, "Queue")),
                         (QueueTab::Recents, &gettext(app.locale, "Recent")),
+                        (QueueTab::Dj, &gettext(app.locale, "DJ")),
                     ],
                     tab,
                 );
@@ -114,6 +115,10 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         {
             app.actions.push(Action::LoadMoreRecents);
         }
+        if app.queue_tab == QueueTab::Dj {
+            super::dj::contents(app, ui);
+            return;
+        }
         crate::autoscroll::show(
             ui,
             "queue-panel-scroll",
@@ -130,6 +135,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
             |ui| match app.queue_tab {
                 QueueTab::Queue => contents(app, ui, true),
                 QueueTab::Recents => recents_contents(app, ui),
+                QueueTab::Dj => {}
             },
         );
     });
@@ -225,6 +231,7 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
                 &[
                     (QueueTab::Queue, &gettext(app.locale, "Queue")),
                     (QueueTab::Recents, &gettext(app.locale, "Recent")),
+                    (QueueTab::Dj, &gettext(app.locale, "DJ")),
                 ],
                 tab,
             );
@@ -261,6 +268,10 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::LoadMoreRecents);
     }
+    if app.queue_tab == QueueTab::Dj {
+        super::dj::contents(app, ui);
+        return;
+    }
     crate::autoscroll::show(
         ui,
         "queue-fullscreen-scroll",
@@ -277,6 +288,7 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
         |ui| match app.queue_tab {
             QueueTab::Queue => contents(app, ui, true),
             QueueTab::Recents => recents_contents(app, ui),
+            QueueTab::Dj => {}
         },
     );
 }

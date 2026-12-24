@@ -199,6 +199,8 @@ pub enum QueueTab {
     #[default]
     Queue,
     Recents,
+    /// The conversation with Spotify's DJ.
+    Dj,
 }
 
 impl QueueTab {
@@ -206,6 +208,7 @@ impl QueueTab {
         match self {
             Self::Queue => "queue",
             Self::Recents => "recents",
+            Self::Dj => "dj",
         }
     }
 
@@ -213,6 +216,7 @@ impl QueueTab {
         match text {
             "queue" => Some(Self::Queue),
             "recents" => Some(Self::Recents),
+            "dj" => Some(Self::Dj),
             // Backward compatibility with the old tab name.
             "recently_played" => Some(Self::Recents),
             _ => None,
@@ -1368,6 +1372,13 @@ pub enum Action {
     LoadMoreRecents,
     ReloadRecents,
     SetQueueTab(QueueTab),
+    /// Open the queue panel on its DJ tab, or close it from there.
+    ToggleDjPanel,
+    /// Ask DJ for music in the listener's own words.
+    AskDj(String),
+    /// Start a new set of DJ's own choosing.
+    PlayDj,
+    ClearDjChat,
     LoadMoreArtistAlbums(String),
     SetDiscographyFilter {
         artist_id: String,

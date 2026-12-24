@@ -47,11 +47,14 @@ use serde::Serialize;
 use sysinfo::System;
 use thiserror::Error;
 
+pub mod dj;
+
 component! {
     SpClient : SpClientInner {
         accesspoint: Option<SocketAddress> = None,
         strategy: RequestStrategy = RequestStrategy::default(),
         client_token: Option<Token> = None,
+        dj_request: Option<dj::DjRequest> = None,
     }
 }
 
@@ -965,10 +968,13 @@ impl SpClient {
         let mut tts = TtsRequest::new();
         tts.set_ssml(ssml.to_string());
         tts.audio_format = AudioFormat::MP3.into();
-        tts.tts_voice = TtsVoice::from_str(voice).unwrap_or(TtsVoice::VOICE1).into();
-        tts.tts_provider = TtsProvider::from_str(provider)
-            .unwrap_or(TtsProvider::SONANTIC_FAST)
-            .into();
+        tts.tts_voice = tts_voice(voice);
+        tts.tts_provider = tts_provider(provider);
+        // English is what the service assumes; any other language is named, or
+        // an English model reads the script.
+        if let Some(language) = ssml_language(ssml).filter(|lang| !lang.starts_with("en")) {
+            tts.language = language.to_string();
+        }
         tts.sample_rate_hz = 44_100;
 
         let token = self.session().login5().auth_token().await?;
@@ -1092,6 +1098,9 @@ impl SpClient {
     /// The next page of a context that streams in pages, like DJ, from the
     /// `next_page_url` of the last. It answers with the page alone.
     pub async fn get_context_page(&self, next_page_url: &str) -> Result<ContextPage, Error> {
+        if next_page_url.starts_with(dj::PAGE_PREFIX) {
+            return self.next_dj_request_page(next_page_url).await;
+        }
         lexicon_endpoint(next_page_url)?;
         let res = self.get_next_page(next_page_url).await?;
         let page_json = String::from_utf8(res.to_vec())?;
@@ -1244,6 +1253,51 @@ mod collection_tests {
             _ => -1,
         };
         assert_eq!(provider, ItemProvider::PROVIDER_CONTEXT.value());
+    }
+}
+
+/// Voices are numbered, and newer ones than the schema names go by number.
+fn tts_voice(voice: &str) -> EnumOrUnknown<TtsVoice> {
+    voice
+        .strip_prefix("VOICE")
+        .and_then(|number| number.parse().ok())
+        .map_or(TtsVoice::VOICE1.into(), EnumOrUnknown::from_i32)
+}
+
+fn tts_provider(provider: &str) -> EnumOrUnknown<TtsProvider> {
+    match provider {
+        // Newer than the schema.
+        "OPENAI" => EnumOrUnknown::from_i32(7),
+        "SONANTIC_LARGE" => EnumOrUnknown::from_i32(8),
+        known => TtsProvider::from_str(known)
+            .unwrap_or(TtsProvider::SONANTIC_FAST)
+            .into(),
+    }
+}
+
+/// The `xml:lang` a narration script declares.
+fn ssml_language(ssml: &str) -> Option<&str> {
+    let (_, rest) = ssml.split_once("xml:lang=\"")?;
+    rest.split_once('"').map(|(language, _)| language)
+}
+
+#[cfg(test)]
+mod tts_tests {
+    use super::*;
+
+    #[test]
+    fn newer_voices_and_providers_are_not_replaced_by_the_defaults() {
+        assert_eq!(tts_voice("VOICE1").value(), 1);
+        assert_eq!(tts_voice("VOICE81").value(), 81);
+        assert_eq!(tts_voice("").value(), 1);
+        assert_eq!(tts_provider("SONANTIC_LARGE").value(), 8);
+        assert_eq!(tts_provider("CLOUD_TTS").value(), 1);
+        assert_eq!(tts_provider("").value(), 6);
+        assert_eq!(
+            ssml_language("<speak xml:lang=\"de-DE\">Hallo"),
+            Some("de-DE")
+        );
+        assert_eq!(ssml_language("<speak>Hi"), None);
     }
 }
 
