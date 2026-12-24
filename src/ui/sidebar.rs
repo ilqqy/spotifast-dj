@@ -1065,6 +1065,16 @@ fn album_entry(app: &App, album: &crate::api::models::Album, added_at: Option<i6
     }
 }
 
+fn artist_is_followed(app: &App, uri: &str) -> bool {
+    app.is_saved(uri).unwrap_or_else(|| {
+        app.library
+            .artists
+            .items
+            .iter()
+            .any(|artist| artist.uri == uri)
+    })
+}
+
 fn artist_entry(app: &App, artist: &crate::api::models::Artist) -> Entry {
     let art = EntryArt::of(app);
     Entry {
@@ -1096,7 +1106,9 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
         ));
     }
     for artist in &app.library.artists.items {
-        entries.push(artist_entry(app, artist));
+        if artist_is_followed(app, &artist.uri) {
+            entries.push(artist_entry(app, artist));
+        }
     }
     let mut seen: std::collections::HashSet<String> = entries
         .iter()
@@ -1177,12 +1189,18 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
                         .push(Action::LoadLibraryContext(Page::Album(id)));
                 }
             }
-            Page::Artist(id) => {
+            Page::Artist(id) if artist_is_followed(app, uri) => {
                 let cached = app.artist_pages.get(&id);
                 let artist = cached
                     .and_then(|page| page.artist.get())
                     .or_else(|| app.library_artists.get(&id).and_then(Loadable::get))
-                    .or_else(|| app.library.artists.items.iter().find(|artist| artist.id == id))
+                    .or_else(|| {
+                        app.library
+                            .artists
+                            .items
+                            .iter()
+                            .find(|artist| artist.id == id)
+                    })
                     .or_else(|| app.known_artist(&id));
                 if let Some(artist) = artist {
                     entries.push(artist_entry(app, artist));
@@ -1621,6 +1639,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
         }
         Filter::Artists => {
             for artist in &app.library.artists.items {
+                if !artist_is_followed(app, &artist.uri) {
+                    continue;
+                }
                 if !needle.is_empty() && !artist.name.to_lowercase().contains(&needle) {
                     continue;
                 }
@@ -2711,7 +2732,7 @@ mod ordering_tests {
             };
             app.settings.sidebar_width = 280.0;
             let mut frame = |events: Vec<egui::Event>| {
-                ctx.run_ui(
+                let mut output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -2721,7 +2742,9 @@ mod ordering_tests {
                         ..Default::default()
                     },
                     |ui| show(&mut app, ui),
-                )
+                );
+                output.textures_delta.clear();
+                output
             };
             frame(Vec::new());
             frame(Vec::new());
@@ -3092,10 +3115,55 @@ mod ordering_tests {
             entries[0].image.as_deref(),
             Some("https://example.com/recent.jpg")
         );
-        // Recent artist URIs without local metadata are fetched like albums.
-        assert!(app.actions.iter().any(|action| {
+        assert!(!app.actions.iter().any(|action| {
             matches!(action, Action::LoadLibraryContext(Page::Artist(id)) if id == "unfollowed")
         }));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn recent_artists_require_following_even_with_cached_metadata_or_a_pin() {
+        use crate::api::models::Artist;
+        let mut app = app("exclude-unfollowed-artists");
+        let followed = "spotify:artist:followed";
+        let unfollowed = "spotify:artist:unfollowed";
+        let unknown = "spotify:artist:unknown";
+        let artist = |uri: &str| Artist {
+            id: uri.rsplit(':').next().unwrap().into(),
+            uri: uri.into(),
+            name: uri.into(),
+            ..Default::default()
+        };
+        app.library.artists.items = vec![artist(followed)];
+        app.library_artists
+            .insert("unfollowed".into(), Loadable::Loaded(artist(unfollowed)));
+        app.artist_pages.entry("unknown".into()).or_default().artist =
+            Loadable::Loaded(artist(unknown));
+        app.recent_contexts = vec![unfollowed.into(), unknown.into(), followed.into()];
+        app.settings.pinned_contexts = vec![unfollowed.into()];
+        app.saved.insert(unfollowed.into(), false);
+        let mut entries = Vec::new();
+        recent_library_rows(&mut app, "spotify:artist:", &mut entries);
+        assert_eq!(
+            entries.iter().map(Entry::ordering_key).collect::<Vec<_>>(),
+            [followed]
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadLibraryContext(Page::Artist(_))))
+        );
+        app.saved.insert(followed.into(), false);
+        entries.clear();
+        recent_library_rows(&mut app, "spotify:artist:", &mut entries);
+        assert!(entries.is_empty());
+        app.saved.insert(unknown.into(), true);
+        entries.clear();
+        recent_library_rows(&mut app, "spotify:artist:", &mut entries);
+        assert_eq!(
+            entries.iter().map(Entry::ordering_key).collect::<Vec<_>>(),
+            [unknown]
+        );
         app.backend.shutdown();
     }
 
