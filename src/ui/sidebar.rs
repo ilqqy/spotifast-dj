@@ -577,6 +577,43 @@ fn permute<T>(entries: &mut [T], order: &[usize]) {
     }
 }
 
+fn show_sidebar_panel<R>(
+    panel: egui::Panel,
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let stroke = ui.visuals().widgets.hovered.fg_stroke;
+    ui.visuals_mut().widgets.hovered.fg_stroke = egui::Stroke::NONE;
+    let response = panel.show(ui, |ui| {
+        ui.visuals_mut().widgets.hovered.fg_stroke = stroke;
+        add_contents(ui)
+    });
+    ui.visuals_mut().widgets.hovered.fg_stroke = stroke;
+    let resize_id = egui::Id::new("sidebar").with("__resize");
+    let hover_id = resize_id.with("hover-started");
+    if ui
+        .ctx()
+        .read_response(resize_id)
+        .is_some_and(|handle| handle.hovered() && !handle.dragged())
+    {
+        let now = ui.input(|input| input.time);
+        let started = ui
+            .ctx()
+            .data_mut(|data| *data.get_temp_mut_or_insert_with::<f64>(hover_id, || now));
+        let remaining = 0.2 - (now - started);
+        if remaining <= 0.0 {
+            let rect = response.response.rect;
+            ui.painter()
+                .vline(rect.right() - stroke.width * 0.5, rect.y_range(), stroke);
+        } else {
+            ui.ctx().request_repaint_after_secs(remaining as f32);
+        }
+    } else {
+        ui.ctx().data_mut(|data| data.remove_temp::<f64>(hover_id));
+    }
+    response
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     // The traffic lights float over the top-left of the sidebar now, so the
@@ -602,7 +639,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .size_range(fit.range.clone())
         .show_separator_line(false)
         .frame(Frame::new().fill(palette.panel));
-    let response = panel.show(ui, |ui| {
+    let response = show_sidebar_panel(panel, ui, |ui| {
         let rail = cover_rail(ui.ctx(), ui.max_rect().width());
         let expanded_art = has_expanded_art(app) && !rail;
         let floating_art = app.settings.sidebar_grid && expanded_art;
