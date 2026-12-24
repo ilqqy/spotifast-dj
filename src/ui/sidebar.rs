@@ -11,21 +11,54 @@ use crate::theme::{self, Icon, Palette};
 
 const DEFAULT_ROW_HEIGHT: f32 = 60.0;
 const COMPACT_ROW_HEIGHT: f32 = 32.0;
-/// Width at or below which the library shows covers only, like Spotify.
-const COVER_RAIL_WIDTH: f32 = 72.0;
-/// Inner content width at or below which rows become covers only.
-const COVER_RAIL_THRESHOLD: f32 = 100.0;
+const COVER_RAIL_THRESHOLD: f32 = 200.0;
+const COVER_RAIL_HYSTERESIS: f32 = 8.0;
 const COVER_RAIL_ART: f32 = 48.0;
 const COVER_RAIL_ROW_HEIGHT: f32 = 64.0;
 const COVER_RAIL_ROW_GAP: f32 = 6.0;
-const SIDEBAR_EXPANDED_WIDTH: f32 = 280.0;
 
-fn cover_rail_outer(width: f32) -> bool {
-    width <= 120.0
+fn cover_rail(ctx: &egui::Context, width: f32) -> bool {
+    let id = egui::Id::new("sidebar-cover-rail");
+    ctx.data_mut(|data| {
+        let threshold = match data.get_temp::<bool>(id) {
+            Some(true) => COVER_RAIL_THRESHOLD + COVER_RAIL_HYSTERESIS,
+            Some(false) => COVER_RAIL_THRESHOLD - COVER_RAIL_HYSTERESIS,
+            None => COVER_RAIL_THRESHOLD,
+        };
+        let rail = width <= threshold;
+        data.insert_temp(id, rail);
+        rail
+    })
 }
 
-fn cover_rail_inner(width: f32) -> bool {
-    width <= COVER_RAIL_THRESHOLD
+#[cfg(test)]
+mod cover_rail_tests {
+    use super::cover_rail;
+
+    #[test]
+    fn initial_layout_follows_the_sidebar_width() {
+        assert!(cover_rail(&egui::Context::default(), 72.0));
+        assert!(cover_rail(&egui::Context::default(), 200.0));
+        assert!(!cover_rail(&egui::Context::default(), 240.0));
+    }
+
+    #[test]
+    fn holding_the_resize_boundary_keeps_the_current_layout() {
+        let ctx = egui::Context::default();
+        assert!(cover_rail(&ctx, 72.0));
+        for _ in 0..100 {
+            for width in [199.5, 200.0, 200.5, 207.0] {
+                assert!(cover_rail(&ctx, width));
+            }
+        }
+        assert!(!cover_rail(&ctx, 240.0));
+        for _ in 0..100 {
+            for width in [200.5, 200.0, 199.5, 193.0] {
+                assert!(!cover_rail(&ctx, width));
+            }
+        }
+        assert!(cover_rail(&ctx, 180.0));
+    }
 }
 
 struct Entry {
@@ -545,9 +578,6 @@ fn permute<T>(entries: &mut [T], order: &[usize]) {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let rail = cover_rail_outer(app.settings.sidebar_width);
-    let expanded_art = has_expanded_art(app) && !rail;
-    let floating_art = app.settings.sidebar_grid && expanded_art;
     // The traffic lights float over the top-left of the sidebar now, so the
     // first nav row has to start below them.
     let top = 12
@@ -565,44 +595,36 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.settings.sidebar_width,
         ui.available_width() - super::topbar::least_width(ui.ctx()) - beside,
     );
-    // yielding_panel only grows the remembered width. Collapse must shrink it
-    // too, or the next frame writes the old width back into settings.
-    let panel_id = egui::Id::new("sidebar");
-    let target = app
-        .settings
-        .sidebar_width
-        .clamp(*fit.range.start(), *fit.range.end());
-    if let Some(mut state) = egui::containers::panel::PanelState::load(ui.ctx(), panel_id)
-        && (state.outer_rect.width() - target).abs() > 0.5
-        && !ui.ctx().is_being_dragged(panel_id.with("__resize"))
-    {
-        state.outer_rect.set_width(target);
-        ui.ctx()
-            .data_mut(|data| data.insert_persisted(panel_id, state));
-    }
     let panel = egui::Panel::left("sidebar")
         .resizable(true)
         .default_size(app.settings.sidebar_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin {
-            left: if rail { 8 } else { 12 },
-            right: if rail { 8 } else { 8 },
-            top,
-            bottom: if expanded_art { 0 } else { 8 },
-        }));
+        .frame(Frame::new().fill(palette.panel));
     let response = panel.show(ui, |ui| {
-        let art_rect = expanded_art.then(|| expanded_art_rect(ui));
-        if let Some(rect) = art_rect.filter(|_| !floating_art) {
-            reserve_expanded_art(ui, rect);
-        }
-        contents(app, ui, art_rect.filter(|_| floating_art));
-        if let Some(rect) = art_rect {
-            if floating_art {
-                paint_grid_art_mask(app, ui, rect);
-            }
-            paint_expanded_art(app, ui, rect);
-        }
+        let rail = cover_rail(ui.ctx(), ui.max_rect().width());
+        let expanded_art = has_expanded_art(app) && !rail;
+        let floating_art = app.settings.sidebar_grid && expanded_art;
+        Frame::new()
+            .inner_margin(Margin {
+                left: if rail { 8 } else { 12 },
+                right: if rail { 8 } else { 12 },
+                top,
+                bottom: if expanded_art { 0 } else { 8 },
+            })
+            .show(ui, |ui| {
+                let art_rect = expanded_art.then(|| expanded_art_rect(ui));
+                if let Some(rect) = art_rect.filter(|_| !floating_art) {
+                    reserve_expanded_art(ui, rect);
+                }
+                contents(app, ui, art_rect.filter(|_| floating_art), rail);
+                if let Some(rect) = art_rect {
+                    if floating_art {
+                        paint_grid_art_mask(app, ui, rect);
+                    }
+                    paint_expanded_art(app, ui, rect);
+                }
+            });
     });
     let width = response.response.rect.width();
     if (width - app.settings.sidebar_width).abs() > 1.0
@@ -1174,11 +1196,10 @@ fn nav_row(
 
 /// Draw Library navigation, shelf controls, search, and the visible rows.
 /// Playlist ownership and text filters are applied before ordering and pin placement.
-fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
+fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool) {
     let palette = app.palette;
     let page = app.page().clone();
     let locale = app.locale;
-    let rail = cover_rail_inner(ui.max_rect().width());
     ui.add_space(4.0);
     if rail {
         ui.vertical_centered(|ui| {
@@ -1258,104 +1279,116 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
 
     let mut focus_search = false;
 
+    let button_gap = if rail { 0.0 } else { 2.0 };
+    let button_count = if rail { 2.0 } else { 4.0 };
+    let button_width =
+        button_count * (16.0 + theme::ICON_BUTTON_PAD) + (button_count - 1.0) * button_gap;
+    let show_library_icon = !rail;
     ui.horizontal(|ui| {
-        if !rail {
+        ui.spacing_mut().item_spacing.x = button_gap;
+        if rail {
+            ui.add_space(((ui.available_width() - button_width) * 0.5).max(0.0));
+        }
+        if show_library_icon {
             ui.add_space(6.0);
             theme::icon(ui, Icon::Library, 22.0, palette.secondary);
             ui.add_space(2.0);
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let collapse_label = if rail {
-                gettext(locale, "Expand library")
-            } else {
-                gettext(locale, "Show covers only")
-            };
-            if theme::icon_button(
-                ui,
-                Icon::PanelLeft,
-                16.0,
-                palette.secondary,
-                palette.text,
-                &collapse_label,
-            )
-            .clicked()
-            {
-                app.settings.sidebar_width = if rail {
-                    SIDEBAR_EXPANDED_WIDTH
-                } else {
-                    COVER_RAIL_WIDTH
-                };
-                app.actions.push(Action::SettingsChanged);
-            }
-            if !rail {
-                let grid = app.settings.sidebar_grid;
-                let (icon, label) = if grid {
-                    (Icon::LayoutList, gettext(locale, "Show as list"))
-                } else {
-                    (Icon::LayoutGrid, gettext(locale, "Show as grid"))
-                };
-                if theme::icon_button(ui, icon, 16.0, palette.secondary, palette.text, &label)
-                    .clicked()
-                {
-                    app.actions.push(Action::SetLibraryGrid(!grid));
-                }
-            }
-            // One item never deserved a menu: the plus creates directly.
-            if theme::icon_button(
-                ui,
-                Icon::Plus,
-                16.0,
-                palette.secondary,
-                palette.text,
-                &gettext(locale, "Create a playlist"),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
-                    name: String::new(),
-                    public: false,
-                    add_uris: Vec::new(),
-                }));
-            }
-            if !rail {
+        let width = if rail {
+            button_width
+        } else {
+            ui.available_width()
+        };
+        ui.allocate_ui_with_layout(
+            vec2(width, 16.0 + theme::ICON_BUTTON_PAD),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing = vec2(button_gap, 4.0);
                 if theme::icon_button(
                     ui,
-                    Icon::Search,
+                    Icon::PanelLeft,
                     16.0,
                     palette.secondary,
                     palette.text,
-                    &gettext(locale, "Search Your Library"),
+                    super::keys::platform_shortcut(
+                        &gettext(locale, "Hide sidebar (Ctrl+B)"),
+                        &gettext(locale, "Hide sidebar (Cmd+B)"),
+                    ),
                 )
                 .clicked()
                 {
-                    show_search = !show_search;
-                    if show_search {
-                        focus_search = true;
+                    app.actions.push(Action::ToggleSidebar);
+                }
+                if !rail {
+                    let grid = app.settings.sidebar_grid;
+                    let (icon, label) = if grid {
+                        (Icon::LayoutList, gettext(locale, "Show as list"))
                     } else {
-                        app.library.filter.clear();
+                        (Icon::LayoutGrid, gettext(locale, "Show as grid"))
+                    };
+                    if theme::icon_button(ui, icon, 16.0, palette.secondary, palette.text, &label)
+                        .clicked()
+                    {
+                        app.actions.push(Action::SetLibraryGrid(!grid));
                     }
                 }
-                // The buttons come first; the heading takes the space left,
-                // a little smaller where a translation runs long, and gives way
-                // to them in the narrowest sidebar, where the icon still names
-                // the section.
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let heading = gettext(locale, "Library");
-                    let room = ui.available_width() - 6.0;
-                    let fits = [15.0, 14.0, 13.0].into_iter().find(|&size| {
-                        ui.painter()
-                            .layout_no_wrap(heading.to_string(), theme::bold(size), palette.text)
-                            .size()
-                            .x
-                            <= room
-                    });
-                    if let Some(size) = fits {
-                        theme::text(ui, heading, theme::bold(size), palette.text);
+                if theme::icon_button(
+                    ui,
+                    Icon::Plus,
+                    16.0,
+                    palette.secondary,
+                    palette.text,
+                    &gettext(locale, "Create a playlist"),
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
+                        name: String::new(),
+                        public: false,
+                        add_uris: Vec::new(),
+                    }));
+                }
+                if !rail {
+                    if theme::icon_button(
+                        ui,
+                        Icon::Search,
+                        16.0,
+                        palette.secondary,
+                        palette.text,
+                        &gettext(locale, "Search Your Library"),
+                    )
+                    .clicked()
+                    {
+                        show_search = !show_search;
+                        if show_search {
+                            focus_search = true;
+                        } else {
+                            app.library.filter.clear();
+                        }
                     }
-                });
-            }
-        });
+                }
+                if show_library_icon {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let heading = gettext(locale, "Library");
+                        let room = ui.available_width() - 6.0;
+                        let fits = [15.0, 14.0, 13.0].into_iter().find(|&size| {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    heading.to_string(),
+                                    theme::bold(size),
+                                    palette.text,
+                                )
+                                .size()
+                                .x
+                                <= room
+                        });
+                        if let Some(size) = fits {
+                            theme::text(ui, heading, theme::bold(size), palette.text);
+                        }
+                    });
+                }
+            },
+        );
     });
     ui.add_space(6.0);
 
@@ -2527,6 +2560,93 @@ mod ordering_tests {
     use crate::settings::Settings;
 
     const TEST_ART: EntryArt = EntryArt { row: 64, grid: 300 };
+
+    #[test]
+    fn sidebar_layout_updates_during_a_held_resize_and_centers_the_cover_rail() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = app(&format!("live-sidebar-drag-{dark}"));
+            app.attach(&ctx);
+            app.palette = if dark {
+                Palette::dark()
+            } else {
+                Palette::light()
+            };
+            app.settings.sidebar_width = 280.0;
+            let mut frame = |events: Vec<egui::Event>| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1000.0, 900.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| show(&mut app, ui),
+                )
+            };
+            frame(Vec::new());
+            frame(Vec::new());
+            let original =
+                egui::containers::panel::PanelState::load(&ctx, egui::Id::new("sidebar"))
+                    .unwrap()
+                    .outer_rect;
+            let handle = pos2(original.right() - 1.0, original.top() + 300.0);
+            frame(vec![egui::Event::PointerMoved(handle)]);
+            frame(vec![egui::Event::PointerButton {
+                pos: handle,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for (width, expected_rail) in [
+                (180.0, true),
+                (72.0, true),
+                (120.0, true),
+                (200.0, true),
+                (200.5, true),
+                (199.5, true),
+                (240.0, false),
+                (200.0, false),
+                (193.0, false),
+                (180.0, true),
+            ] {
+                let pointer = pos2(original.left() + width, handle.y);
+                frame(vec![egui::Event::PointerMoved(pointer)]);
+                let output = frame(Vec::new());
+                let tree = output.platform_output.accesskit_update.unwrap();
+                let bounds = |label: &str| {
+                    tree.nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .and_then(|(_, node)| node.bounds())
+                };
+                let home = bounds("Home").unwrap();
+                let rail = home.x1 - home.x0 < 40.0;
+                assert_eq!(
+                    rail, expected_rail,
+                    "wrong layout during a held drag at {width}"
+                );
+                if rail {
+                    let search = bounds("Search").unwrap();
+                    let plus = bounds("Create a playlist").unwrap();
+                    let hide = bounds("Hide sidebar (Ctrl+B)").unwrap();
+                    let center = (home.x0 + home.x1) * 0.5;
+                    assert!(((search.x0 + search.x1) * 0.5 - center).abs() <= 1.0);
+                    assert!(
+                        ((plus.x0.min(hide.x0) + plus.x1.max(hide.x1)) * 0.5 - center).abs() <= 1.0
+                    );
+                    assert!((plus.y0 - hide.y0).abs() <= 1.0);
+                    assert!(bounds("Show as grid").is_none());
+                } else {
+                    assert!(bounds("Show as grid").is_some());
+                }
+            }
+            app.backend.shutdown();
+        }
+    }
 
     #[test]
     fn recent_library_sidebar_renders_and_opens_albums_in_both_widths_and_themes() {
