@@ -25,8 +25,13 @@ pub const PAGE_PADDING: f32 = 24.0;
 /// Spotify-style bouncing bars for the row that is playing right now.
 /// Five thin bars, capped to a small glyph so they stay track-number sized.
 pub fn paint_playing_bars(ui: &Ui, rect: Rect, color: Color32) {
-    let t = ui.input(|input| input.time) as f32;
-    ui.ctx().request_repaint();
+    // Wrap the phase in f64 first: after hours of uptime an f32 clock is too
+    // coarse for a smooth wave.
+    let t = (ui.input(|input| input.time) * 7.5).rem_euclid(std::f64::consts::TAU) as f32;
+    // About 30 frames a second is smooth for bars this small; asking for
+    // every frame would redraw the whole window at the display's refresh rate
+    // for as long as music plays.
+    ui.ctx().request_repaint_after_secs(1.0 / 30.0);
     let center = rect.center();
     let bar_w = 2.0;
     let gap = 2.0;
@@ -38,7 +43,7 @@ pub fn paint_playing_bars(ui: &Ui, rect: Rect, color: Color32) {
     let start_x = (center.x - total_w * 0.5).round();
     let radius = CornerRadius::same((bar_w * 0.5).round() as u8);
     for (index, phase) in phases.iter().enumerate() {
-        let wave = ((t * 7.5 + *phase).sin() * 0.5 + 0.5).powf(0.85);
+        let wave = ((t + *phase).sin() * 0.5 + 0.5).powf(0.85);
         let height = (min_h + (max_h - min_h) * wave).round().max(min_h);
         let x = start_x + index as f32 * (bar_w + gap);
         let y = (center.y - height * 0.5).round();

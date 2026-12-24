@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::ensure;
 use protobuf::CodedInputStream;
@@ -7,7 +7,9 @@ use protobuf::CodedInputStream;
 pub struct Pages {
     next: String,
     tokens: HashSet<String>,
-    items: Vec<(String, i32)>,
+    /// Every record in arrival order: URI, pin time, and whether it is a
+    /// removal.
+    items: Vec<(String, i32, bool)>,
     count: usize,
 }
 
@@ -59,17 +61,25 @@ impl Pages {
         Ok(self.next.is_empty())
     }
 
-    pub fn finish(mut self) -> Vec<String> {
-        self.items.sort_by_key(|(_, added)| *added);
-        let mut seen = HashSet::new();
-        self.items
+    /// The pins in the order they were made. The pages read like a log, so
+    /// an item's last record is its state: a removal after a pin unpins it,
+    /// and a pin after a removal pins it again.
+    pub fn finish(self) -> Vec<String> {
+        let mut latest: HashMap<String, (i32, usize, bool)> = HashMap::new();
+        for (order, (uri, added, removed)) in self.items.into_iter().enumerate() {
+            latest.insert(uri, (added, order, removed));
+        }
+        let mut pins: Vec<_> = latest
             .into_iter()
-            .filter_map(|(uri, _)| seen.insert(uri.clone()).then_some(uri))
-            .collect()
+            .filter(|(_, (_, _, removed))| !removed)
+            .map(|(uri, (added, order, _))| (added, order, uri))
+            .collect();
+        pins.sort();
+        pins.into_iter().map(|(_, _, uri)| uri).collect()
     }
 }
 
-fn pin_item(bytes: &[u8]) -> anyhow::Result<Option<(String, i32)>> {
+fn pin_item(bytes: &[u8]) -> anyhow::Result<Option<(String, i32, bool)>> {
     let mut input = CodedInputStream::from_bytes(bytes);
     let mut uri = String::new();
     let mut added = 0;
@@ -82,13 +92,16 @@ fn pin_item(bytes: &[u8]) -> anyhow::Result<Option<(String, i32)>> {
             _ => protobuf::rt::skip_field_for_tag(tag, &mut input)?,
         }
     }
-    if removed {
-        return Ok(None);
-    }
+    // Removals are kept, not skipped: a removal on a later page has to undo
+    // a pin read from an earlier one.
     if uri == "spotify:collection"
         || (uri.starts_with("spotify:user:") && uri.ends_with(":collection"))
     {
-        return Ok(Some((crate::settings::LIKED_SONGS_KEY.into(), added)));
+        return Ok(Some((
+            crate::settings::LIKED_SONGS_KEY.into(),
+            added,
+            removed,
+        )));
     }
     let Some(uri) = crate::link::parse(&uri) else {
         return Ok(None);
@@ -101,7 +114,7 @@ fn pin_item(bytes: &[u8]) -> anyhow::Result<Option<(String, i32)>> {
                 | crate::model::Page::Artist(_)
         )
     )
-    .then_some((uri, added)))
+    .then_some((uri, added, removed)))
 }
 
 #[cfg(test)]
@@ -199,6 +212,23 @@ mod tests {
             assert!(!pages.absorb(&page(&[], &format!("page-{i}"))).unwrap());
         }
         assert!(pages.request("me").is_err());
+    }
+
+    #[test]
+    fn a_removal_on_a_later_page_unpins_an_earlier_pin() {
+        let album = "spotify:album:0000000000000000000001";
+        let playlist = "spotify:playlist:0000000000000000000002";
+        let mut pages = Pages::default();
+        assert!(
+            !pages
+                .absorb(&page(
+                    &[item(album, 10, false), item(playlist, 20, false)],
+                    "more"
+                ))
+                .unwrap()
+        );
+        assert!(pages.absorb(&page(&[item(album, 30, true)], "")).unwrap());
+        assert_eq!(pages.finish(), [playlist]);
     }
 
     #[test]

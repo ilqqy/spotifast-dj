@@ -18,7 +18,7 @@ const COVER_RAIL_ROW_HEIGHT: f32 = 64.0;
 const COVER_RAIL_ROW_GAP: f32 = 6.0;
 
 fn cover_rail(ctx: &egui::Context, width: f32) -> bool {
-    let id = egui::Id::new("sidebar-cover-rail");
+    let id = egui::Id::unique("sidebar-cover-rail");
     ctx.data_mut(|data| {
         let threshold = match data.get_temp::<bool>(id) {
             Some(true) => COVER_RAIL_THRESHOLD + COVER_RAIL_HYSTERESIS,
@@ -384,24 +384,17 @@ pub(crate) fn selected_sort(app: &App, shelf: Filter) -> LibrarySort {
     {
         return sort;
     }
+    // Recently played is the mixed library of playlists, albums and artists,
+    // so it is the default even with folders; a local arrangement the user
+    // dragged into place still wins.
     match shelf {
-        Filter::Artists => LibrarySort::RecentlyPlayed,
         Filter::Playlists if !app.settings.sidebar_order.is_empty() => LibrarySort::Local,
-        Filter::Playlists
-            if app
-                .rootlist
-                .iter()
-                .any(|row| matches!(row, crate::player::RootlistEntry::FolderStart { .. })) =>
-        {
-            LibrarySort::Spotify
-        }
-        Filter::Playlists => LibrarySort::RecentlyPlayed,
+        Filter::Playlists | Filter::Artists => LibrarySort::RecentlyPlayed,
         _ => LibrarySort::Library,
     }
 }
 
 /// Offer only the sort modes supported by this shelf and queue the selected change.
-#[allow(dead_code)]
 fn sort_menu(app: &mut App, ui: &mut egui::Ui, shelf: Filter, selected: LibrarySort) {
     let locale = app.locale;
     let labels = [
@@ -589,7 +582,7 @@ fn show_sidebar_panel<R>(
         add_contents(ui)
     });
     ui.visuals_mut().widgets.hovered.fg_stroke = stroke;
-    let resize_id = egui::Id::new("sidebar").with("__resize");
+    let resize_id = egui::Id::unique("sidebar").with("__resize");
     let hover_id = resize_id.with("hover-started");
     if ui
         .ctx()
@@ -1135,16 +1128,21 @@ fn artist_entry(app: &App, artist: &crate::api::models::Artist) -> Entry {
 
 fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
     playlist_rows(app, LibrarySort::RecentlyPlayed, needle, entries);
-    for saved in &app.library.albums.items {
-        entries.push(album_entry(
-            app,
-            &saved.album,
-            saved_time(saved.added_at.as_deref()),
-        ));
-    }
-    for artist in &app.library.artists.items {
-        if artist_is_followed(app, &artist.uri) {
-            entries.push(artist_entry(app, artist));
+    // By You narrows the list to the account's own playlists: no albums or
+    // artists, saved or recent.
+    let by_you = app.settings.library_by_you;
+    if !by_you {
+        for saved in &app.library.albums.items {
+            entries.push(album_entry(
+                app,
+                &saved.album,
+                saved_time(saved.added_at.as_deref()),
+            ));
+        }
+        for artist in &app.library.artists.items {
+            if artist_is_followed(app, &artist.uri) {
+                entries.push(artist_entry(app, artist));
+            }
         }
     }
     let mut seen: std::collections::HashSet<String> = entries
@@ -1191,7 +1189,10 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
                     entry.playlist_index = None;
                     entries.push(entry);
                 } else if cached.is_none_or(|page| matches!(page.playlist, Loadable::NotLoaded))
-                    && !app.library_playlists.contains_key(&id)
+                    && app.library_context_due(
+                        uri,
+                        app.library_playlists.get(&id).map(|(_, state)| state),
+                    )
                     && app.is_connected()
                     && app.network_reachable
                 {
@@ -1199,7 +1200,7 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
                         .push(Action::LoadLibraryContext(Page::Playlist(id)));
                 }
             }
-            Page::Album(id) => {
+            Page::Album(id) if !by_you => {
                 let cached = app.album_pages.get(&id);
                 let album = cached
                     .and_then(|page| page.album.get())
@@ -1218,7 +1219,7 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
                 if let Some(album) = album {
                     entries.push(album_entry(app, album, None));
                 } else if cached.is_none_or(|page| matches!(page.album, Loadable::NotLoaded))
-                    && !app.library_albums.contains_key(&id)
+                    && app.library_context_due(uri, app.library_albums.get(&id))
                     && app.is_connected()
                     && app.network_reachable
                 {
@@ -1226,7 +1227,7 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
                         .push(Action::LoadLibraryContext(Page::Album(id)));
                 }
             }
-            Page::Artist(id) if artist_is_followed(app, uri) => {
+            Page::Artist(id) if !by_you && artist_is_followed(app, uri) => {
                 let cached = app.artist_pages.get(&id);
                 let artist = cached
                     .and_then(|page| page.artist.get())
@@ -1242,7 +1243,7 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
                 if let Some(artist) = artist {
                     entries.push(artist_entry(app, artist));
                 } else if cached.is_none_or(|page| matches!(page.artist, Loadable::NotLoaded))
-                    && !app.library_artists.contains_key(&id)
+                    && app.library_context_due(uri, app.library_artists.get(&id))
                     && app.is_connected()
                     && app.network_reachable
                 {
@@ -1258,6 +1259,47 @@ fn recent_library_rows(app: &mut App, needle: &str, entries: &mut Vec<Entry>) {
             || entry.name.to_lowercase().contains(needle)
             || entry.subtitle.to_lowercase().contains(needle)
     });
+}
+
+/// Keeps reading a saved shelf the mixed list shows in full. A failed read
+/// is tried again 30 seconds later instead of leaving the shelf short for
+/// the rest of the session.
+fn load_whole_shelf(app: &mut App, ui: &egui::Ui, page: Page) {
+    if !app.is_connected() || !app.network_reachable {
+        return;
+    }
+    let (loading, failed, wanted) = match page {
+        Page::Albums => {
+            let shelf = &app.library.albums;
+            let wanted = !shelf.loaded_once || shelf.can_load_more();
+            (shelf.loading, shelf.error.is_some(), wanted)
+        }
+        Page::Artists => {
+            let shelf = &app.library.artists;
+            let wanted = !shelf.loaded_once || shelf.can_load_more();
+            (shelf.loading, shelf.error.is_some(), wanted)
+        }
+        _ => return,
+    };
+    if loading || !wanted {
+        return;
+    }
+    if failed {
+        let retry_id = egui::Id::unique(("library-shelf-retry-at", page.encode()));
+        let now = ui.input(|input| input.time);
+        let retry_at =
+            ui.data_mut(|data| *data.get_temp_mut_or_insert_with(retry_id, || now + 30.0));
+        if now < retry_at {
+            ui.ctx().request_repaint_after_secs((retry_at - now) as f32);
+            return;
+        }
+        ui.data_mut(|data| data.remove_temp::<f64>(retry_id));
+        match page {
+            Page::Albums => app.library.albums.error = None,
+            _ => app.library.artists.error = None,
+        }
+    }
+    app.actions.push(Action::LoadMore(page));
 }
 
 fn nav_row(
@@ -1511,11 +1553,18 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
             }
         });
     }
-    let sort = if filter == Filter::Playlists {
-        LibrarySort::RecentlyPlayed
-    } else {
-        selected_sort(app, filter)
-    };
+    ui.data_mut(|data| {
+        data.insert_temp(filter_id, filter);
+        data.insert_temp(show_search_id, show_search);
+    });
+    // The cover rail has no shelf chips or search field to show what is
+    // narrowing the list, so it shows the whole library; the chosen shelf
+    // and search come back with the full width.
+    let filter = if rail { Filter::Playlists } else { filter };
+    let sort = selected_sort(app, filter);
+    // Recently played mixes albums and artists into the playlists, as
+    // Spotify's Recents does; the other orders are the playlist shelf's own.
+    let mixed = filter == Filter::Playlists && sort == LibrarySort::RecentlyPlayed;
     if !rail {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -1526,7 +1575,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
                 let response = theme::soft_button(ui, &palette, None, &label, by_you);
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::Button,
+                        egui::Role::Button,
                         ui.is_enabled(),
                         by_you,
                         &*label,
@@ -1538,10 +1587,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
             }
         });
     }
-    ui.data_mut(|data| {
-        data.insert_temp(filter_id, filter);
-        data.insert_temp(show_search_id, show_search);
-    });
     if show_search && !rail {
         ui.add_space(4.0);
         let response = super::widgets::search_field(
@@ -1562,33 +1607,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
     // Make sure the selected shelf is loading.
     match filter {
         Filter::Playlists => {
-            if app.is_connected()
-                && app.network_reachable
-                && !app.library.albums.loading
-                && app.library.albums.error.is_none()
-                && (!app.library.albums.loaded_once || app.library.albums.can_load_more())
-            {
-                app.actions.push(Action::LoadMore(Page::Albums));
-            }
-            if app.is_connected()
-                && app.network_reachable
-                && !app.library.artists.loading
-                && (!app.library.artists.loaded_once || app.library.artists.can_load_more())
-            {
-                let now = ui.input(|input| input.time);
-                let retry_id = egui::Id::new("library-artists-retry-at");
-                let retry_at = ui
-                    .data(|data| data.get_temp::<f64>(retry_id))
-                    .unwrap_or(0.0);
-                if app.library.artists.error.is_some() {
-                    if now >= retry_at {
-                        app.library.artists.error = None;
-                        ui.data_mut(|data| data.insert_temp(retry_id, now + 30.0));
-                        app.actions.push(Action::LoadMore(Page::Artists));
-                    }
-                } else {
-                    app.actions.push(Action::LoadMore(Page::Artists));
-                }
+            if mixed && !app.settings.library_by_you {
+                load_whole_shelf(app, ui, Page::Albums);
+                load_whole_shelf(app, ui, Page::Artists);
             }
         }
         Filter::Albums => {
@@ -1620,7 +1641,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
         }
     }
 
-    let needle = app.library.filter.trim().to_lowercase();
+    let needle = if rail {
+        String::new()
+    } else {
+        app.library.filter.trim().to_lowercase()
+    };
     let mut entries: Vec<Entry> = Vec::new();
     let art = EntryArt::of(app);
     let mut loading = false;
@@ -1628,7 +1653,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
     let mut more_page: Option<Page> = None;
     match filter {
         Filter::Playlists => {
-            recent_library_rows(app, &needle, &mut entries);
+            if mixed {
+                recent_library_rows(app, &needle, &mut entries);
+            } else {
+                playlist_rows(app, sort, &needle, &mut entries);
+            }
             match &app.library.playlists {
                 Loadable::Loaded(_) => {}
                 Loadable::Loading | Loadable::NotLoaded => loading = true,
@@ -2182,7 +2211,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>, rail: bool
                 if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
                     && let Some(drag) = egui::DragAndDrop::take_payload::<DragEntry>(ui.ctx())
                 {
-                    if filter == Filter::Playlists && custom_order {
+                    // The mixed list holds albums and artists too and has no
+                    // playlist arrangement to save: a drop there only
+                    // arranges pins.
+                    if filter == Filter::Playlists && !mixed {
                         drop_playlist_row(app, &entries, pinned_rows, slot, &drag.uri);
                     } else {
                         drop_row(app, &entries, pinned_rows, slot, &drag.uri);
@@ -2483,7 +2515,10 @@ fn library_grid(
         && ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
         && let Some(drag) = egui::DragAndDrop::take_payload::<DragEntry>(ui.ctx())
     {
-        if filter == Filter::Playlists && custom_order {
+        // As in the list: the mixed Recently played view only arranges pins.
+        if filter == Filter::Playlists
+            && selected_sort(app, filter) != LibrarySort::RecentlyPlayed
+        {
             drop_playlist_row(app, entries, pinned_rows, slot, &drag.uri);
         } else {
             drop_row(app, entries, pinned_rows, slot, &drag.uri);
@@ -2861,7 +2896,7 @@ mod ordering_tests {
                 app.settings.sidebar_width = width;
                 app.settings
                     .library_sort
-                    .insert(Filter::Playlists, LibrarySort::Local);
+                    .insert(Filter::Playlists, LibrarySort::RecentlyPlayed);
                 app.library.albums.items.clear();
                 app.recent_contexts = vec!["spotify:album:recent".into(), uri("recent")];
                 app.album_pages.entry("recent".into()).or_default().album =
@@ -3105,6 +3140,67 @@ mod ordering_tests {
                 .iter()
                 .any(|entry| entry.uri == "spotify:album:pinned")
         );
+    }
+
+    #[test]
+    fn recently_played_is_the_playlist_default_even_with_folders() {
+        let mut app = app("default-sort-with-folders");
+        app.settings.library_sort.clear();
+        app.settings.sidebar_order.clear();
+        app.rootlist = vec![
+            crate::player::RootlistEntry::FolderStart {
+                id: "folder".into(),
+                name: "Folder".into(),
+            },
+            crate::player::RootlistEntry::FolderEnd,
+        ];
+        assert_eq!(
+            selected_sort(&app, Filter::Playlists),
+            LibrarySort::RecentlyPlayed
+        );
+        app.settings.sidebar_order = vec![uri("a")];
+        assert_eq!(selected_sort(&app, Filter::Playlists), LibrarySort::Local);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn by_you_leaves_albums_and_artists_out_of_the_mixed_list() {
+        use crate::api::models::{Album, Artist, SavedAlbum};
+        let mut app = app("by-you-mixed");
+        app.library.albums.items = vec![SavedAlbum {
+            album: Album {
+                id: "saved".into(),
+                uri: "spotify:album:saved".into(),
+                name: "Saved album".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        app.library.artists.items = vec![Artist {
+            id: "followed".into(),
+            uri: "spotify:artist:followed".into(),
+            name: "Followed artist".into(),
+            ..Default::default()
+        }];
+        app.recent_contexts = vec![
+            "spotify:album:recent".into(),
+            "spotify:artist:followed".into(),
+        ];
+        app.settings.library_by_you = true;
+        app.actions.clear();
+        let mut entries = Vec::new();
+        recent_library_rows(&mut app, "", &mut entries);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !matches!(entry.page, Page::Album(_) | Page::Artist(_)))
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadLibraryContext(_)))
+        );
+        app.backend.shutdown();
     }
 
     #[test]

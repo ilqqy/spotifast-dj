@@ -68,6 +68,10 @@ const PASS_SLACK: Duration = Duration::from_millis(30);
 /// How long a playlist list Spotify turned away waits before it is asked
 /// for again.
 const PLAYLISTS_RETRY: Duration = Duration::from_secs(60);
+/// First wait before the sidebar reads a recent or pinned context's
+/// metadata again after a failed read; each further failure doubles it.
+const LIBRARY_CONTEXT_RETRY: Duration = Duration::from_secs(30);
+const LIBRARY_CONTEXT_RETRY_MAX: Duration = Duration::from_secs(600);
 /// How long background work goes on before the top bar's spinner shows it,
 /// so fast answers never flash it.
 const BACKGROUND_QUIET: Duration = Duration::from_secs(1);
@@ -674,6 +678,9 @@ pub struct App {
     pub library_playlists: HashMap<String, (u64, Loadable<Playlist>)>,
     pub library_albums: HashMap<String, Loadable<Album>>,
     pub library_artists: HashMap<String, Loadable<Artist>>,
+    /// When a failed sidebar metadata read may be tried again, by context
+    /// URI, with the wait that set it.
+    library_context_retry: HashMap<String, (Instant, Duration)>,
     /// One checkpoint snapshot at a time, including pages evicted while it writes.
     playlist_cache_write_in_flight: bool,
     load_generation: u64,
@@ -1479,6 +1486,7 @@ impl App {
             library_playlists: HashMap::new(),
             library_albums: HashMap::new(),
             library_artists: HashMap::new(),
+            library_context_retry: HashMap::new(),
             playlist_cache_write_in_flight: false,
             load_generation: 0,
             album_pages: HashMap::new(),
@@ -4072,6 +4080,7 @@ impl App {
         self.library_playlists.clear();
         self.library_albums.clear();
         self.library_artists.clear();
+        self.library_context_retry.clear();
         self.album_pages.clear();
         self.hidden_songs.clear();
         self.hidden_songs_revision = self.hidden_songs_revision.wrapping_add(1);
@@ -6904,9 +6913,12 @@ impl App {
             .retain(|id, _| contexts.contains(&format!("spotify:album:{id}")));
         self.library_artists
             .retain(|id, _| contexts.contains(&format!("spotify:artist:{id}")));
+        self.library_context_retry.retain(|uri, _| contexts.contains(uri));
         match page {
             Page::Playlist(id) => {
-                if self.library_playlists.contains_key(&id) {
+                let uri = format!("spotify:playlist:{id}");
+                let state = self.library_playlists.get(&id).map(|(_, state)| state);
+                if !self.library_context_due(&uri, state) {
                     return;
                 }
                 self.load_generation = self.load_generation.wrapping_add(1);
@@ -6916,14 +6928,16 @@ impl App {
                 self.backend.api(ApiRequest::Playlist { id, generation });
             }
             Page::Album(id) => {
-                if self.library_albums.contains_key(&id) {
+                let uri = format!("spotify:album:{id}");
+                if !self.library_context_due(&uri, self.library_albums.get(&id)) {
                     return;
                 }
                 self.library_albums.insert(id.clone(), Loadable::Loading);
                 self.backend.api(ApiRequest::Album { id });
             }
             Page::Artist(id) => {
-                if self.library_artists.contains_key(&id) {
+                let uri = format!("spotify:artist:{id}");
+                if !self.library_context_due(&uri, self.library_artists.get(&id)) {
                     return;
                 }
                 self.library_artists.insert(id.clone(), Loadable::Loading);
@@ -6931,6 +6945,36 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Whether the sidebar may read a recent or pinned context's metadata:
+    /// never asked for, or its last read failed and the retry wait is over.
+    pub(crate) fn library_context_due<T>(&self, uri: &str, state: Option<&Loadable<T>>) -> bool {
+        match state {
+            None => true,
+            Some(Loadable::Failed(_)) => self
+                .library_context_retry
+                .get(uri)
+                .is_some_and(|(at, _)| Instant::now() >= *at),
+            Some(_) => false,
+        }
+    }
+
+    /// Forgets a context's retry wait once a read succeeds; a failed read
+    /// waits before the next try, twice as long each time up to the cap,
+    /// so a deleted playlist is not asked for every frame.
+    fn note_library_context_read(&mut self, uri: String, ok: bool) {
+        if ok {
+            self.library_context_retry.remove(&uri);
+            return;
+        }
+        let wait = self
+            .library_context_retry
+            .get(&uri)
+            .map_or(LIBRARY_CONTEXT_RETRY, |(_, wait)| {
+                (*wait * 2).min(LIBRARY_CONTEXT_RETRY_MAX)
+            });
+        self.library_context_retry.insert(uri, (Instant::now() + wait, wait));
     }
 
     pub fn ensure_loaded(&mut self, page: Page) {
@@ -9454,6 +9498,8 @@ impl App {
                             .cloned()
                             .map_err(|error| friendly_api_error(self.locale, error)),
                     );
+                    let uri = format!("spotify:playlist:{id}");
+                    self.note_library_context_read(uri, result.is_ok());
                 }
                 if self
                     .playlist_pages
@@ -10273,6 +10319,8 @@ impl App {
                             .cloned()
                             .map_err(|error| friendly_api_error(self.locale, error)),
                     );
+                    let uri = format!("spotify:artist:{id}");
+                    self.note_library_context_read(uri, result.is_ok());
                     if !self.artist_pages.contains_key(&id) {
                         return;
                     }
@@ -10371,7 +10419,14 @@ impl App {
                             })
                             .map_err(|error| friendly_api_error(self.locale, error)),
                     );
+                    let uri = format!("spotify:album:{id}");
+                    self.note_library_context_read(uri, result.is_ok());
                     if !self.album_pages.contains_key(&id) {
+                        // The row's subtitle names singles and EPs, which
+                        // only the album type lookup can tell.
+                        if let Ok(album) = &result {
+                            self.request_album_types(std::iter::once(album));
+                        }
                         return;
                     }
                 }
@@ -26185,6 +26240,48 @@ mod tests {
         assert!(session.imported_pin_accounts.contains("listener"));
         let settings = Settings::load(&app.dirs.settings_file());
         assert_eq!(settings.pinned_contexts, [local]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn failed_sidebar_metadata_is_read_again_after_a_growing_wait() {
+        let mut app = test_app("library-context-retry");
+        crate::demo::populate(&mut app);
+        let uri = "spotify:album:flaky";
+        app.recent_contexts = vec![uri.into()];
+        let fail = |app: &mut App| {
+            app.handle_api(ApiResponse::Album {
+                id: "flaky".into(),
+                result: Err(crate::api::ApiError::Status {
+                    status: 500,
+                    message: "boom".into(),
+                }),
+            });
+        };
+        app.load_library_context(Page::Album("flaky".into()));
+        fail(&mut app);
+        assert!(matches!(app.library_albums["flaky"], Loadable::Failed(_)));
+        assert!(!app.library_context_due(uri, app.library_albums.get("flaky")));
+        assert_eq!(app.library_context_retry[uri].1, LIBRARY_CONTEXT_RETRY);
+        app.library_context_retry.get_mut(uri).unwrap().0 = Instant::now();
+        assert!(app.library_context_due(uri, app.library_albums.get("flaky")));
+        app.load_library_context(Page::Album("flaky".into()));
+        assert!(matches!(app.library_albums["flaky"], Loadable::Loading));
+        fail(&mut app);
+        assert_eq!(app.library_context_retry[uri].1, LIBRARY_CONTEXT_RETRY * 2);
+        app.library_context_retry.get_mut(uri).unwrap().0 = Instant::now();
+        app.load_library_context(Page::Album("flaky".into()));
+        app.handle_api(ApiResponse::Album {
+            id: "flaky".into(),
+            result: Ok(Album {
+                id: "flaky".into(),
+                uri: uri.into(),
+                name: "Back again".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(app.library_albums["flaky"].get().unwrap().name, "Back again");
+        assert!(!app.library_context_retry.contains_key(uri));
         app.backend.shutdown();
     }
 
