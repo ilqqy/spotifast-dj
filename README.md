@@ -215,3 +215,5 @@ Licensed under the [MIT License](LICENSE).
     <img alt="Spotifast GitHub stars over time" src="https://api.star-history.com/chart?repos=crmne/spotifast&amp;type=date">
   </picture>
 </a>
+
+The library sidebar combines playlists and saved albums, ordered by recent listening with pinned items first. Recently played albums and playlists appear even when they are not saved. Missing titles and covers use the existing Spotify metadata routes; these background reads do not change the open page or start playback.

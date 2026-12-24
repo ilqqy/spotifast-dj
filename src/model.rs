@@ -1359,6 +1359,7 @@ pub enum Action {
     SetTopPeriod(TopPeriod),
     FocusSearch,
     LoadMore(Page),
+    LoadLibraryContext(Page),
     LoadWindow {
         page: Page,
         position: u32,

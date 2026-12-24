@@ -671,6 +671,8 @@ pub struct App {
     pub queue_tab: QueueTab,
     pub search: SearchState,
     pub playlist_pages: HashMap<String, PlaylistPage>,
+    pub library_playlists: HashMap<String, (u64, Loadable<Playlist>)>,
+    pub library_albums: HashMap<String, Loadable<Album>>,
     /// One checkpoint snapshot at a time, including pages evicted while it writes.
     playlist_cache_write_in_flight: bool,
     load_generation: u64,
@@ -1472,6 +1474,8 @@ impl App {
                 .unwrap_or_default(),
             search: SearchState::default(),
             playlist_pages: HashMap::new(),
+            library_playlists: HashMap::new(),
+            library_albums: HashMap::new(),
             playlist_cache_write_in_flight: false,
             load_generation: 0,
             album_pages: HashMap::new(),
@@ -4037,6 +4041,8 @@ impl App {
             ..HomeData::default()
         };
         self.playlist_pages.clear();
+        self.library_playlists.clear();
+        self.library_albums.clear();
         self.album_pages.clear();
         self.hidden_songs.clear();
         self.hidden_songs_revision = self.hidden_songs_revision.wrapping_add(1);
@@ -6831,6 +6837,42 @@ impl App {
             )));
     }
 
+    fn load_library_context(&mut self, page: Page) {
+        if !self.is_connected() || !self.network_reachable {
+            return;
+        }
+        let contexts: HashSet<String> = self
+            .recent_contexts
+            .iter()
+            .chain(self.settings.library_pins().iter())
+            .cloned()
+            .collect();
+        self.library_playlists
+            .retain(|id, _| contexts.contains(&format!("spotify:playlist:{id}")));
+        self.library_albums
+            .retain(|id, _| contexts.contains(&format!("spotify:album:{id}")));
+        match page {
+            Page::Playlist(id) => {
+                if self.library_playlists.contains_key(&id) {
+                    return;
+                }
+                self.load_generation = self.load_generation.wrapping_add(1);
+                let generation = self.load_generation;
+                self.library_playlists
+                    .insert(id.clone(), (generation, Loadable::Loading));
+                self.backend.api(ApiRequest::Playlist { id, generation });
+            }
+            Page::Album(id) => {
+                if self.library_albums.contains_key(&id) {
+                    return;
+                }
+                self.library_albums.insert(id.clone(), Loadable::Loading);
+                self.backend.api(ApiRequest::Album { id });
+            }
+            _ => {}
+        }
+    }
+
     pub fn ensure_loaded(&mut self, page: Page) {
         if !self.is_connected() {
             return;
@@ -9331,6 +9373,16 @@ impl App {
                 generation,
                 mut result,
             } => {
+                if let Some((expected, state)) = self.library_playlists.get_mut(&id)
+                    && *expected == generation
+                {
+                    state.refresh(
+                        result
+                            .as_ref()
+                            .cloned()
+                            .map_err(|error| friendly_api_error(self.locale, error)),
+                    );
+                }
                 if self
                     .playlist_pages
                     .get(&id)
@@ -10225,6 +10277,21 @@ impl App {
                 }
             }
             ApiResponse::Album { id, result } => {
+                if let Some(state) = self.library_albums.get_mut(&id) {
+                    state.refresh(
+                        result
+                            .as_ref()
+                            .map(|album| {
+                                let mut album = album.clone();
+                                album.tracks = None;
+                                album
+                            })
+                            .map_err(|error| friendly_api_error(self.locale, error)),
+                    );
+                    if !self.album_pages.contains_key(&id) {
+                        return;
+                    }
+                }
                 // An earlier Web API header has no page generation. Once the
                 // session resolves a countdown page, its preview and playable
                 // cache own this album; a late generic header cannot replace it.
@@ -14073,6 +14140,7 @@ impl App {
                 }
             }
             Action::LoadMore(page) => self.load_more(page),
+            Action::LoadLibraryContext(page) => self.load_library_context(page),
             Action::LoadWindow { page, position } => self.load_window(page, position),
             Action::RetryWindow(page) => self.retry_window(page),
             Action::LoadMoreRecents => self.load_more_recents(),
@@ -25875,6 +25943,75 @@ mod tests {
         app.on_soloist(crate::soloist::Update::Stream(Some(stream())));
         app.apply(Action::SetSoloist(false), &ctx);
         assert!(app.soloist_streams.is_empty(), "turning off forgets them");
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn recent_library_metadata_survives_page_eviction_without_loading_song_pages() {
+        let mut app = test_app("recent-library-metadata");
+        crate::demo::populate(&mut app);
+        let playlist_uri = "spotify:playlist:recent-playlist".to_string();
+        let album_uri = "spotify:album:recent-album".to_string();
+        app.recent_contexts = vec![playlist_uri.clone(), album_uri.clone()];
+        app.load_library_context(Page::Playlist("recent-playlist".into()));
+        app.load_library_context(Page::Album("recent-album".into()));
+        let generation = app.library_playlists["recent-playlist"].0;
+        app.handle_api(ApiResponse::Playlist {
+            id: "recent-playlist".into(),
+            generation: generation + 1,
+            result: Ok(Playlist {
+                id: "recent-playlist".into(),
+                uri: playlist_uri.clone(),
+                name: "Stale".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(matches!(
+            app.library_playlists["recent-playlist"].1,
+            Loadable::Loading
+        ));
+        app.handle_api(ApiResponse::Playlist {
+            id: "recent-playlist".into(),
+            generation,
+            result: Ok(Playlist {
+                id: "recent-playlist".into(),
+                uri: playlist_uri.clone(),
+                name: "Recent playlist".into(),
+                ..Default::default()
+            }),
+        });
+        app.handle_api(ApiResponse::Album {
+            id: "recent-album".into(),
+            result: Ok(Album {
+                id: "recent-album".into(),
+                uri: album_uri.clone(),
+                name: "Recent album".into(),
+                tracks: Some(Default::default()),
+                ..Default::default()
+            }),
+        });
+        app.evict_stale_pages();
+        assert_eq!(
+            app.library_playlists["recent-playlist"]
+                .1
+                .get()
+                .unwrap()
+                .name,
+            "Recent playlist"
+        );
+        let album = app.library_albums["recent-album"].get().unwrap();
+        assert_eq!(album.name, "Recent album");
+        assert!(album.tracks.is_none());
+        assert!(!app.playlist_pages.contains_key("recent-playlist"));
+        assert!(!app.album_pages.contains_key("recent-album"));
+        app.settings.pinned_contexts = vec![album_uri];
+        app.recent_contexts = vec!["spotify:album:new".into()];
+        app.load_library_context(Page::Album("new".into()));
+        assert!(!app.library_playlists.contains_key("recent-playlist"));
+        assert!(app.library_albums.contains_key("recent-album"));
+        app.reset_data();
+        assert!(app.library_albums.is_empty());
+        assert!(app.library_playlists.is_empty());
         app.backend.shutdown();
     }
 
