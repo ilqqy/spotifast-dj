@@ -912,7 +912,9 @@ pub enum Command {
     /// The words of a track, from LRCLIB.
     Lyrics(Box<LyricsRequest>),
     /// The account's playlist tree, folders and all, from the session.
-    Rootlist,
+    Rootlist {
+        import_pins: bool,
+    },
     /// Internal: a rootlist read completed for this signed-in session.
     RootlistFinished {
         generation: u64,
@@ -1979,6 +1981,7 @@ struct Worker {
     /// does. The rootlist carries invitation edit permissions, which no
     /// other request reports.
     rootlist_pending: bool,
+    rootlist_import_pins: bool,
     album_type_lookup: AlbumTypeLookup,
     /// Saved shows waiting for the streaming session to say which are audiobooks.
     audiobook_lookup: BTreeSet<String>,
@@ -2108,6 +2111,7 @@ impl Worker {
             engine: None,
             heard: None,
             rootlist_pending: false,
+            rootlist_import_pins: false,
             album_type_lookup: AlbumTypeLookup::default(),
             audiobook_lookup: BTreeSet::new(),
             playlist_header_lookup: PlaylistHeaderLookup::default(),
@@ -2852,7 +2856,7 @@ impl Worker {
                     });
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
-                Command::Rootlist => self.fetch_rootlist(),
+                Command::Rootlist { import_pins } => self.fetch_rootlist(import_pins),
                 Command::RootlistFinished { generation, result } => {
                     self.on_rootlist_finished(generation, result);
                 }
@@ -3617,6 +3621,7 @@ impl Worker {
         self.cancel_search();
         self.signed_in = false;
         self.rootlist_pending = false;
+        self.rootlist_import_pins = false;
         self.made_for_you = Arc::new(crate::made_for_you::MadeForYou::new(self.http.clone()));
         self.new_releases = Arc::new(crate::new_releases::NewReleases::new(self.http.clone()));
         self.session.send_modify(|generation| *generation += 1);
@@ -4583,18 +4588,20 @@ impl Worker {
         });
     }
 
-    fn fetch_rootlist(&mut self) {
+    fn fetch_rootlist(&mut self, import_pins: bool) {
         if !self.signed_in {
             return;
         }
         self.rootlist_pending = true;
+        self.rootlist_import_pins |= import_pins;
         self.start_rootlist();
     }
 
     fn start_rootlist(&mut self) {
+        let import_pins = self.rootlist_import_pins;
         let fetch = self.engine.clone().map(|engine| async move {
             engine
-                .rootlist()
+                .rootlist(import_pins)
                 .await
                 .map_err(|error| format!("{error:#}"))
         });
@@ -4616,6 +4623,7 @@ impl Worker {
             return;
         };
         self.rootlist_pending = false;
+        self.rootlist_import_pins = false;
         let commands = self.commands.clone();
         let mut session = self.session.subscribe();
         let generation = *session.borrow_and_update();
@@ -9721,15 +9729,17 @@ mod authorization_tests {
         assert!(worker.engine.is_none());
 
         worker.signed_in = true;
-        worker.fetch_rootlist();
-        worker.fetch_rootlist();
+        worker.fetch_rootlist(true);
+        worker.fetch_rootlist(false);
         assert!(worker.rootlist_pending);
+        assert!(worker.rootlist_import_pins);
 
         let (commands, mut results) = mpsc::unbounded_channel();
         worker.commands = commands;
         runtime.block_on(async {
             let fetched = || async {
                 Ok(crate::player::Rootlist {
+                    pins: None,
                     entries: vec![crate::player::RootlistEntry::Playlist(
                         "spotify:playlist:shared".into(),
                     )],
@@ -9768,11 +9778,11 @@ mod authorization_tests {
         let (runtime, mut worker, events) = worker("rootlist-signout");
         let _entered = runtime.enter();
         worker.signed_in = true;
-        worker.fetch_rootlist();
+        worker.fetch_rootlist(false);
         let generation = *worker.session.borrow();
         worker.sign_out();
         assert!(!worker.rootlist_pending);
-        worker.fetch_rootlist();
+        worker.fetch_rootlist(false);
         assert!(
             !worker.rootlist_pending,
             "signed-out work must not be deferred"

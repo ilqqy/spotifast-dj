@@ -254,6 +254,14 @@ it paused. Three such reconnects in ten minutes after which no sound
 played, or six in half an hour in all, stop the recovery; after that, a
 song whose audio does not arrive is skipped as before.
 
+The first successful library refresh for each account also attempts a read-only
+import of its music pins from Spotify's `ylpin` collection, using the existing
+local playback session and `/collection/v2/paging`. Every page must succeed
+before local pins change. Failed imports keep local pins and retry on a later
+refresh. A successful import is remembered per account in the session file;
+subsequent pin edits stay local and are not re-imported. No Web API quota is used.
+The private collection protocol can change without notice.
+
 ## What the client stores
 
 - Since 0.8.0, shared and personal Web API grants

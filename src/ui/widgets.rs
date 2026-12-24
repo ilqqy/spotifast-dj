@@ -22,6 +22,31 @@ pub const CARD_ART: f32 = CARD_WIDTH - 24.0;
 pub const CARD_GAP: f32 = 14.0;
 pub const PAGE_PADDING: f32 = 24.0;
 
+/// Spotify-style bouncing bars for the row that is playing right now.
+/// Five thin bars, capped to a small glyph so they stay track-number sized.
+pub fn paint_playing_bars(ui: &Ui, rect: Rect, color: Color32) {
+    let t = ui.input(|input| input.time) as f32;
+    ui.ctx().request_repaint();
+    let center = rect.center();
+    let bar_w = 2.0;
+    let gap = 2.0;
+    let max_h = 12.0;
+    let min_h = 4.0;
+    let phases = [0.0_f32, 1.1, 2.3, 3.4, 4.6];
+    let n = phases.len() as f32;
+    let total_w = n * bar_w + (n - 1.0) * gap;
+    let start_x = (center.x - total_w * 0.5).round();
+    let radius = CornerRadius::same((bar_w * 0.5).round() as u8);
+    for (index, phase) in phases.iter().enumerate() {
+        let wave = ((t * 7.5 + *phase).sin() * 0.5 + 0.5).powf(0.85);
+        let height = (min_h + (max_h - min_h) * wave).round().max(min_h);
+        let x = start_x + index as f32 * (bar_w + gap);
+        let y = (center.y - height * 0.5).round();
+        let bar = Rect::from_min_size(pos2(x, y), vec2(bar_w, height));
+        ui.painter().rect_filled(bar, radius, color);
+    }
+}
+
 /// Draws an image (or a placeholder) in a square.
 pub fn cover(
     ui: &mut Ui,
@@ -2040,7 +2065,7 @@ pub(crate) fn number_cell(
         };
         theme::paint_icon(ui, icon, cell, 14.0, palette.text);
     } else if look.playing {
-        theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, palette.accent);
+        paint_playing_bars(ui, cell, palette.accent);
     } else {
         let color = if look.is_current {
             palette.accent
@@ -2115,7 +2140,7 @@ pub(crate) fn cover_cell(
             theme::paint_icon(ui, icon, cover_rect, 16.0, Color32::WHITE);
         } else if look.playing {
             scrim(110);
-            theme::paint_icon(ui, Icon::AudioLines, cover_rect, 16.0, palette.accent);
+            paint_playing_bars(ui, cover_rect, palette.accent);
         }
     }
 }

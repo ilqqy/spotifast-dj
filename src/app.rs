@@ -129,7 +129,7 @@ const QUEUE_STALE_RETRIES: u8 = 6;
 /// Duplicate queue requests within this window count as one click.
 const QUEUE_ADD_DEBOUNCE: Duration = Duration::from_millis(1500);
 /// How many played contexts the sidebar's Recently played order keeps.
-const RECENT_CONTEXTS_KEPT: usize = 60;
+const RECENT_CONTEXTS_KEPT: usize = 100;
 const CONTAINS_BATCH: usize = 40;
 
 pub struct RemoteSnapshot {
@@ -673,6 +673,7 @@ pub struct App {
     pub playlist_pages: HashMap<String, PlaylistPage>,
     pub library_playlists: HashMap<String, (u64, Loadable<Playlist>)>,
     pub library_albums: HashMap<String, Loadable<Album>>,
+    pub library_artists: HashMap<String, Loadable<Artist>>,
     /// One checkpoint snapshot at a time, including pages evicted while it writes.
     playlist_cache_write_in_flight: bool,
     load_generation: u64,
@@ -951,6 +952,7 @@ pub struct App {
     /// Context URIs most recently played, newest first: the sidebar's
     /// order. Kept with the session, so it survives a restart.
     pub recent_contexts: Vec<String>,
+    imported_pin_accounts: std::collections::BTreeSet<String>,
     /// What was playing when the app last closed, to resume from cold.
     pub resume_context: Option<String>,
     pub resume_track: Option<String>,
@@ -1476,6 +1478,7 @@ impl App {
             playlist_pages: HashMap::new(),
             library_playlists: HashMap::new(),
             library_albums: HashMap::new(),
+            library_artists: HashMap::new(),
             playlist_cache_write_in_flight: false,
             load_generation: 0,
             album_pages: HashMap::new(),
@@ -1622,6 +1625,7 @@ impl App {
             user_name_failures: HashMap::new(),
             user_images: HashMap::new(),
             recent_contexts: session.recent_contexts.clone(),
+            imported_pin_accounts: session.imported_pin_accounts.clone(),
             resume_context: session.last_context.clone(),
             resume_track: session.last_track.clone(),
             resume_position_ms: session.last_position_ms,
@@ -3242,6 +3246,30 @@ impl App {
                                 None
                             }
                         });
+                        if let Some(account) = account_id.as_deref()
+                            && let Some(pins) = rootlist.pins
+                        {
+                            match pins {
+                                Ok(pins)
+                                    if self.imported_pin_accounts.insert(account.to_string()) =>
+                                {
+                                    for pin in pins {
+                                        if pin == crate::settings::LIKED_SONGS_KEY {
+                                            self.settings.liked_songs_pinned = true;
+                                        }
+                                        if !self.settings.pinned_contexts.contains(&pin) {
+                                            self.settings.pinned_contexts.push(pin);
+                                        }
+                                    }
+                                    self.mark_settings_dirty();
+                                    self.session_dirty = true;
+                                }
+                                Err(_) => {
+                                    log::warn!("Spotify pins unavailable; keeping local pins")
+                                }
+                                _ => {}
+                            }
+                        }
                         self.rootlist = rootlist.entries;
                         self.editable_by_grant = rootlist.editable;
                         if let Some(account_id) = account_id {
@@ -4043,6 +4071,7 @@ impl App {
         self.playlist_pages.clear();
         self.library_playlists.clear();
         self.library_albums.clear();
+        self.library_artists.clear();
         self.album_pages.clear();
         self.hidden_songs.clear();
         self.hidden_songs_revision = self.hidden_songs_revision.wrapping_add(1);
@@ -6465,7 +6494,10 @@ impl App {
     fn read_rootlist(&mut self) {
         self.rootlist_wanted = false;
         self.rootlist_read_at = Some(Instant::now());
-        self.backend.send(Command::Rootlist);
+        let import_pins = self
+            .user_id()
+            .is_some_and(|account| !self.imported_pin_accounts.contains(account));
+        self.backend.send(Command::Rootlist { import_pins });
     }
 
     /// Spotify's own apps can reorder playlists and folders while Spotifast
@@ -6698,80 +6730,99 @@ impl App {
 
     /// Fills the Home shelves Spotify has not answered for yet.
     fn restore_home(&mut self, cached: HomeSnapshot) {
-        let home = &mut self.home;
-        if let Some(recent) = cached.recently_played
-            && home.recently_played.get().is_none()
+        let mut seed_recents = None;
         {
-            home.recently_played = Loadable::Loaded(recent);
-        }
-        if let Some(artists) = cached.top_artists
-            && home.top_artists.get().is_none()
-        {
-            home.top_artists = Loadable::Loaded(artists);
-        }
-        if let Some(tracks) = cached.top_tracks
-            && home.top_tracks_by_period[0].get().is_none()
-        {
-            home.top_tracks_by_period[0] = Loadable::Loaded(tracks);
-        }
-        if let Some(tracks) = cached.top_tracks_medium
-            && home.top_tracks_by_period[1].get().is_none()
-        {
-            home.top_tracks_by_period[1] = Loadable::Loaded(tracks);
-        }
-        if let Some(tracks) = cached.top_tracks_long
-            && home.top_tracks_by_period[2].get().is_none()
-        {
-            home.top_tracks_by_period[2] = Loadable::Loaded(tracks);
-        }
-        if !home.top_period_selected && home.top_tracks.get().is_none() {
-            let idx = cached.top_period.index();
-            if let Some(tracks) = home.top_tracks_by_period[idx].get().cloned() {
-                home.top_period = cached.top_period;
-                home.top_tracks = Loadable::Loaded(tracks);
-            } else if let Some(tracks) = home.top_tracks_by_period[home.top_period.index()]
-                .get()
-                .cloned()
+            let home = &mut self.home;
+            if let Some(recent) = cached.recently_played
+                && home.recently_played.get().is_none()
             {
-                home.top_tracks = Loadable::Loaded(tracks);
+                home.recently_played = Loadable::Loaded(recent.clone());
+                seed_recents = Some(recent);
             }
-        } else if home.top_tracks.get().is_none() {
-            let idx = home.top_period.index();
-            if let Some(tracks) = home.top_tracks_by_period[idx].get().cloned() {
-                home.top_tracks = Loadable::Loaded(tracks);
+            if let Some(artists) = cached.top_artists
+                && home.top_artists.get().is_none()
+            {
+                home.top_artists = Loadable::Loaded(artists);
+            }
+            if let Some(tracks) = cached.top_tracks
+                && home.top_tracks_by_period[0].get().is_none()
+            {
+                home.top_tracks_by_period[0] = Loadable::Loaded(tracks);
+            }
+            if let Some(tracks) = cached.top_tracks_medium
+                && home.top_tracks_by_period[1].get().is_none()
+            {
+                home.top_tracks_by_period[1] = Loadable::Loaded(tracks);
+            }
+            if let Some(tracks) = cached.top_tracks_long
+                && home.top_tracks_by_period[2].get().is_none()
+            {
+                home.top_tracks_by_period[2] = Loadable::Loaded(tracks);
+            }
+            if !home.top_period_selected && home.top_tracks.get().is_none() {
+                let idx = cached.top_period.index();
+                if let Some(tracks) = home.top_tracks_by_period[idx].get().cloned() {
+                    home.top_period = cached.top_period;
+                    home.top_tracks = Loadable::Loaded(tracks);
+                } else if let Some(tracks) = home.top_tracks_by_period[home.top_period.index()]
+                    .get()
+                    .cloned()
+                {
+                    home.top_tracks = Loadable::Loaded(tracks);
+                }
+            } else if home.top_tracks.get().is_none() {
+                let idx = home.top_period.index();
+                if let Some(tracks) = home.top_tracks_by_period[idx].get().cloned() {
+                    home.top_tracks = Loadable::Loaded(tracks);
+                }
+            }
+            if home.made_for_you.get().is_none() {
+                let personalized = cached.made_for_you.is_some() && cached.made_for_you_personalized;
+                let playlists = cached.made_for_you.or_else(|| {
+                    (!cached.discover.is_empty()).then(|| {
+                        ["Discover Weekly", "Release Radar", "Daily Mix", "daylist"]
+                            .iter()
+                            .filter_map(|term| cached.discover.get(*term))
+                            .flatten()
+                            .cloned()
+                            .collect()
+                    })
+                });
+                if let Some(mut playlists) = playlists {
+                    playlists
+                        .retain(|playlist| playlist.uri != crate::made_for_you::UNSUPPORTED_DJ_URI);
+                    home.made_for_you = Loadable::Loaded(playlists);
+                    home.made_for_you_personalized = personalized;
+                }
+            }
+            if let Some(mixes) = cached.top_mixes
+                && home.top_mixes.get().is_none()
+            {
+                home.top_mixes = Loadable::Loaded(mixes);
+            }
+            if let Some(albums) = cached.new_releases
+                && home.new_releases.get().is_none()
+            {
+                home.new_releases = Loadable::Loaded(albums);
+            }
+            if !home.podcasts_answered && home.podcasts.is_empty() {
+                home.podcasts = cached.podcasts;
             }
         }
-        if home.made_for_you.get().is_none() {
-            let personalized = cached.made_for_you.is_some() && cached.made_for_you_personalized;
-            let playlists = cached.made_for_you.or_else(|| {
-                (!cached.discover.is_empty()).then(|| {
-                    ["Discover Weekly", "Release Radar", "Daily Mix", "daylist"]
-                        .iter()
-                        .filter_map(|term| cached.discover.get(*term))
-                        .flatten()
-                        .cloned()
-                        .collect()
-                })
-            });
-            if let Some(mut playlists) = playlists {
-                playlists
-                    .retain(|playlist| playlist.uri != crate::made_for_you::UNSUPPORTED_DJ_URI);
-                home.made_for_you = Loadable::Loaded(playlists);
-                home.made_for_you_personalized = personalized;
+        // Sessions from before artist ranking only hold album/playlist
+        // contexts. Seed artists (and any missing contexts) from the cached
+        // play history so the sidebar matches Spotify without waiting on a
+        // fresh RecentlyPlayed answer.
+        if let Some(recent) = seed_recents {
+            let has_artist = self
+                .recent_contexts
+                .iter()
+                .any(|uri| uri.contains(":artist:"));
+            if has_artist {
+                self.note_older_contexts(&recent);
+            } else {
+                self.note_recent_contexts(&recent);
             }
-        }
-        if let Some(mixes) = cached.top_mixes
-            && home.top_mixes.get().is_none()
-        {
-            home.top_mixes = Loadable::Loaded(mixes);
-        }
-        if let Some(albums) = cached.new_releases
-            && home.new_releases.get().is_none()
-        {
-            home.new_releases = Loadable::Loaded(albums);
-        }
-        if !home.podcasts_answered && home.podcasts.is_empty() {
-            home.podcasts = cached.podcasts;
         }
         if matches!(self.page(), Page::TopSongs) {
             let idx = self.home.top_period.index();
@@ -6851,6 +6902,8 @@ impl App {
             .retain(|id, _| contexts.contains(&format!("spotify:playlist:{id}")));
         self.library_albums
             .retain(|id, _| contexts.contains(&format!("spotify:album:{id}")));
+        self.library_artists
+            .retain(|id, _| contexts.contains(&format!("spotify:artist:{id}")));
         match page {
             Page::Playlist(id) => {
                 if self.library_playlists.contains_key(&id) {
@@ -6868,6 +6921,13 @@ impl App {
                 }
                 self.library_albums.insert(id.clone(), Loadable::Loading);
                 self.backend.api(ApiRequest::Album { id });
+            }
+            Page::Artist(id) => {
+                if self.library_artists.contains_key(&id) {
+                    return;
+                }
+                self.library_artists.insert(id.clone(), Loadable::Loading);
+                self.backend.api(ApiRequest::Artist { id });
             }
             _ => {}
         }
@@ -8929,20 +8989,32 @@ impl App {
                             // Accept shuffle changes from another device.
                             self.shuffle_wanted = current;
                         }
-                        if let Some(context) = self
-                            .remote
-                            .as_ref()
-                            .and_then(|remote| remote.state.context.as_ref())
-                            .map(|context| context.uri.clone())
-                        {
+                        let recent_play = self.remote.as_ref().and_then(|remote| {
+                            let context = remote
+                                .state
+                                .context
+                                .as_ref()
+                                .map(|context| context.uri.clone());
                             // Ignore the old context while a takeover settles.
-                            let stale = self.assumed_context.as_ref().is_some_and(|assumed| {
-                                assumed.at.elapsed() < ASSUMED_CONTEXT_HOLD
-                                    && assumed.uri != context
+                            let stale = context.as_ref().is_some_and(|context| {
+                                self.assumed_context.as_ref().is_some_and(|assumed| {
+                                    assumed.at.elapsed() < ASSUMED_CONTEXT_HOLD
+                                        && assumed.uri != *context
+                                })
                             });
-                            if !stale {
-                                self.note_recent_context(&context);
+                            if stale {
+                                return None;
                             }
+                            let track = remote.state.item.as_ref().and_then(|item| match item {
+                                crate::api::models::PlayableItem::Track(track) => {
+                                    Some(track.clone())
+                                }
+                                _ => None,
+                            });
+                            Some((context, track))
+                        });
+                        if let Some((context, track)) = recent_play {
+                            self.note_recent_play(context.as_deref(), track.as_ref());
                         }
                         let uri = self.remote.as_ref().and_then(|remote| {
                             remote
@@ -10194,6 +10266,17 @@ impl App {
                 }
             }
             ApiResponse::Artist { id, result } => {
+                if let Some(state) = self.library_artists.get_mut(&id) {
+                    state.refresh(
+                        result
+                            .as_ref()
+                            .cloned()
+                            .map_err(|error| friendly_api_error(self.locale, error)),
+                    );
+                    if !self.artist_pages.contains_key(&id) {
+                        return;
+                    }
+                }
                 if let Ok(artist) = &result {
                     if let Some(image) = pick_image(&artist.images, 64) {
                         self.tint_for(Some(image));
@@ -11026,7 +11109,33 @@ impl App {
 
     /// Whether the sidebar lists `uri`, so its order has a place for it.
     fn is_sidebar_context(uri: &str) -> bool {
-        uri.contains(":playlist:") || uri.contains(":album:") || uri.contains(":collection")
+        uri.contains(":playlist:")
+            || uri.contains(":album:")
+            || uri.contains(":artist:")
+            || uri.contains(":collection")
+    }
+
+    /// Primary artist URI for library ranking, matching Spotify's Recents.
+    fn primary_artist_uri(track: &crate::api::models::Track) -> Option<String> {
+        let artist = track.artists.first()?;
+        if let Some(uri) = artist.uri.as_ref().filter(|uri| !uri.is_empty()) {
+            return Some(uri.clone());
+        }
+        artist
+            .id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("spotify:artist:{id}"))
+    }
+
+    fn append_older_context(&mut self, uri: &str) {
+        if self.recent_contexts.len() >= RECENT_CONTEXTS_KEPT {
+            return;
+        }
+        if Self::is_sidebar_context(uri) && !self.recent_contexts.iter().any(|held| held == uri) {
+            self.recent_contexts.push(uri.to_string());
+            self.session_dirty = true;
+        }
     }
 
     /// Notes the contexts of a page of history older than every play the
@@ -11034,30 +11143,44 @@ impl App {
     /// already in the order keeps the place a newer play gave it.
     fn note_older_contexts(&mut self, history: &[crate::api::models::PlayHistory]) {
         for play in history {
-            let Some(uri) = play.context.as_ref().map(|context| context.uri.as_str()) else {
-                continue;
-            };
+            if let Some(uri) = play.context.as_ref().map(|context| context.uri.as_str()) {
+                self.append_older_context(uri);
+            }
+            if let Some(uri) = Self::primary_artist_uri(&play.track) {
+                self.append_older_context(&uri);
+            }
             if self.recent_contexts.len() >= RECENT_CONTEXTS_KEPT {
                 break;
-            }
-            if Self::is_sidebar_context(uri) && !self.recent_contexts.iter().any(|held| held == uri)
-            {
-                self.recent_contexts.push(uri.to_string());
-                self.session_dirty = true;
             }
         }
     }
 
     /// Notes every context in a page of play history, oldest first, so
-    /// the newest ends up at the front of the sidebar's order.
+    /// the newest ends up at the front of the sidebar's order. Primary
+    /// artists are included so followed artists rank by listening, as in
+    /// Spotify's library Recents.
     fn note_recent_contexts(&mut self, history: &[crate::api::models::PlayHistory]) {
-        let contexts: Vec<String> = history
-            .iter()
-            .rev()
-            .filter_map(|play| play.context.as_ref().map(|context| context.uri.clone()))
-            .collect();
-        for context in contexts {
-            self.note_recent_context(&context);
+        for play in history.iter().rev() {
+            if let Some(context) = play.context.as_ref().map(|context| context.uri.clone()) {
+                self.note_recent_context(&context);
+            }
+            if let Some(artist) = Self::primary_artist_uri(&play.track) {
+                self.note_recent_context(&artist);
+            }
+        }
+    }
+
+    /// Notes the live play's context and its primary artist together.
+    fn note_recent_play(
+        &mut self,
+        context: Option<&str>,
+        track: Option<&crate::api::models::Track>,
+    ) {
+        if let Some(context) = context {
+            self.note_recent_context(context);
+        }
+        if let Some(artist) = track.and_then(Self::primary_artist_uri) {
+            self.note_recent_context(&artist);
         }
     }
 
@@ -11380,18 +11503,21 @@ impl App {
             None => {}
         }
         let expected_track = keys.iter().find(|key| key.contains(":track:")).cloned();
-        if let Some(uri) = expected_track {
+        if let Some(uri) = expected_track.as_ref() {
             if let Some(context) = &request.context_uri {
-                self.cache_track_from_context(context, &uri);
+                self.cache_track_from_context(context, uri);
             }
-            self.expect_track(uri, request.position_ms);
+            self.expect_track(uri.clone(), request.position_ms);
         } else {
             self.intent_track = None;
         }
         self.set_play_pending(keys);
-        if let Some(context) = request.context_uri.clone() {
-            self.note_recent_context(&context);
-        }
+        let track = expected_track.as_deref().and_then(|uri| {
+            uri.strip_prefix("spotify:track:")
+                .and_then(|id| self.track_cache.get(id))
+                .cloned()
+        });
+        self.note_recent_play(request.context_uri.as_deref(), track.as_ref());
         // Show a context as playing at once, or clear the previous context
         // for a plain track list. Spotify's state catches up behind it.
         self.assumed_context = Some(AssumedContext {
@@ -13544,10 +13670,16 @@ impl App {
                     if let Some(uri) = uris.get(index as usize) {
                         self.cache_track_from_context(&context_uri, uri);
                     }
+                    let played_uri = uris.get(index as usize).cloned();
                     let request = PlayRequest::tracks(uris).starting_at_index(index);
                     self.play_request(request, false);
                     self.played_row = played;
-                    self.note_recent_context(&context_uri);
+                    let track = played_uri.as_deref().and_then(|uri| {
+                        uri.strip_prefix("spotify:track:")
+                            .and_then(|id| self.track_cache.get(id))
+                            .cloned()
+                    });
+                    self.note_recent_play(Some(&context_uri), track.as_ref());
                     self.assumed_context = Some(AssumedContext {
                         uri: context_uri,
                         shuffle: self.shuffle_wanted.then_some(true),
@@ -16001,6 +16133,7 @@ impl App {
                 device_history: self.device_history.clone(),
                 last_page: Some(self.page().encode()),
                 recent_contexts: self.recent_contexts.clone(),
+                imported_pin_accounts: self.imported_pin_accounts.clone(),
                 last_context: self.resume_context.clone(),
                 last_track: self.resume_track.clone(),
                 last_position_ms: self.resume_position_ms,
@@ -26015,6 +26148,74 @@ mod tests {
         app.backend.shutdown();
     }
 
+    #[test]
+    fn spotify_pins_import_once_per_account_and_local_unpin_survives_refresh_and_restart() {
+        let mut app = test_app("spotify-pin-import");
+        crate::demo::populate(&mut app);
+        app.offline = false;
+        app.user = Some(User {
+            id: "listener".into(),
+            ..Default::default()
+        });
+        let album = "spotify:album:imported".to_string();
+        let local = "spotify:playlist:local".to_string();
+        app.settings.pinned_contexts = vec![local.clone()];
+        let event = |pins| Event::Rootlist {
+            result: Ok(crate::player::Rootlist {
+                pins: Some(pins),
+                ..Default::default()
+            }),
+        };
+        app.handle_backend_events(vec![event(Err("unavailable".into()))]);
+        assert!(!app.imported_pin_accounts.contains("listener"));
+        assert_eq!(app.settings.pinned_contexts, [local.clone()]);
+        app.handle_backend_events(vec![event(Ok(vec![album.clone(), local.clone()]))]);
+        assert_eq!(app.settings.pinned_contexts, [local.clone(), album.clone()]);
+        assert!(app.imported_pin_accounts.contains("listener"));
+        app.actions.push(Action::ArrangeLibrary {
+            pinned: vec![local.clone()],
+            playlist_order: None,
+        });
+        app.apply_actions(&egui::Context::default());
+        app.handle_backend_events(vec![event(Ok(vec![album]))]);
+        assert_eq!(app.settings.pinned_contexts, [local.clone()]);
+        app.save_state();
+        app.flush_files();
+        let session = SessionState::load(&app.dirs.session_file());
+        assert!(session.imported_pin_accounts.contains("listener"));
+        let settings = Settings::load(&app.dirs.settings_file());
+        assert_eq!(settings.pinned_contexts, [local]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn pinned_artist_metadata_does_not_open_or_load_an_artist_page() {
+        let mut app = test_app("pinned-artist-metadata");
+        crate::demo::populate(&mut app);
+        let uri = "spotify:artist:pinned".to_string();
+        app.settings.pinned_contexts = vec![uri.clone()];
+        app.load_library_context(Page::Artist("pinned".into()));
+        app.handle_api(ApiResponse::Artist {
+            id: "pinned".into(),
+            result: Ok(Artist {
+                id: "pinned".into(),
+                uri,
+                name: "Pinned artist".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            app.library_artists["pinned"].get().unwrap().name,
+            "Pinned artist"
+        );
+        assert!(!app.artist_pages.contains_key("pinned"));
+        app.load_library_context(Page::Artist("pinned".into()));
+        assert!(app.library_artists["pinned"].get().is_some());
+        app.reset_data();
+        assert!(app.library_artists.is_empty());
+        app.backend.shutdown();
+    }
+
     fn test_app(name: &str) -> App {
         let root =
             std::env::temp_dir().join(format!("spotifast-{name}-test-{}", std::process::id()));
@@ -28073,6 +28274,54 @@ mod tests {
         );
         assert_eq!(app.recent_contexts[0], "spotify:playlist:p4");
         assert_eq!(app.recent_contexts.len(), RECENT_CONTEXTS_KEPT);
+    }
+
+    #[test]
+    fn play_history_ranks_followed_artists_by_listening() {
+        use crate::api::models::ArtistRef;
+        let mut app = test_app("history-ranks-artists");
+        let with_artist = |track: &str, artist: &str, context: &str, at: &str| {
+            let mut item = play(track, at);
+            item.context = Some(crate::api::models::Context {
+                uri: context.to_string(),
+                kind: "album".into(),
+            });
+            item.track.artists = vec![ArtistRef {
+                id: Some(artist.to_string()),
+                uri: Some(format!("spotify:artist:{artist}")),
+                name: artist.to_string(),
+            }];
+            item
+        };
+        app.absorb_recents(
+            history(
+                vec![
+                    with_artist(
+                        "spotify:track:new",
+                        "recent",
+                        "spotify:album:new",
+                        "2026-09-01T12:00:00Z",
+                    ),
+                    with_artist(
+                        "spotify:track:old",
+                        "older",
+                        "spotify:album:old",
+                        "2026-09-01T10:00:00Z",
+                    ),
+                ],
+                None,
+            ),
+            50,
+        );
+        assert_eq!(
+            app.recent_contexts,
+            [
+                "spotify:artist:recent",
+                "spotify:album:new",
+                "spotify:artist:older",
+                "spotify:album:old",
+            ]
+        );
     }
 
     /// Saving to or removing from the library resets that shelf so it is
@@ -38906,6 +39155,7 @@ mod tests {
         // #when the rootlist names the friend's playlist among the editable
         app.handle_backend_events(vec![Event::Rootlist {
             result: Ok(crate::player::Rootlist {
+                pins: None,
                 entries: vec![crate::player::RootlistEntry::Playlist(
                     "spotify:playlist:shared".into(),
                 )],
@@ -39124,6 +39374,7 @@ mod tests {
         });
         app.handle_backend_events(vec![Event::Rootlist {
             result: Ok(crate::player::Rootlist {
+                pins: None,
                 entries: entries.clone(),
                 editable: ["spotify:playlist:one".to_string()].into_iter().collect(),
             }),

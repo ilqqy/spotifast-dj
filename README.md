@@ -216,6 +216,6 @@ Licensed under the [MIT License](LICENSE).
   </picture>
 </a>
 
-The library sidebar combines playlists and saved albums, ordered by recent listening with pinned items first. Recently played albums and playlists appear even when they are not saved. Missing titles and covers use the existing Spotify metadata routes; these background reads do not change the open page or start playback.
+The library sidebar combines playlists, saved albums, and followed artists, ordered by recent listening with pinned items first. Recently played albums and playlists appear even when they are not saved. Music pins from Spotify are imported once per account when local playback connects. Later pinning and unpinning stays local. Missing titles and covers use the existing Spotify metadata routes; these background reads do not change the open page or start playback.
 
 The sidebar toggle hides and restores the library at its remembered width. Compact controls are centered over the covers, and resizing near the compact layout boundary keeps labels stable.

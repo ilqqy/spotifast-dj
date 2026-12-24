@@ -1882,6 +1882,7 @@ pub struct SessionState {
     pub last_page: Option<String>,
     /// Context URIs most recently played, newest first.
     pub recent_contexts: Vec<String>,
+    pub imported_pin_accounts: std::collections::BTreeSet<String>,
     /// What was playing when the app closed, to resume from a cold start.
     pub last_context: Option<String>,
     pub last_track: Option<String>,

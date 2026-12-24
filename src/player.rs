@@ -934,16 +934,32 @@ impl Engine {
 
     /// Account playlist tree in Spotify order, including folder markers,
     /// and which of its playlists the account may add songs to.
-    pub async fn rootlist(&self) -> Result<Rootlist> {
+    pub async fn rootlist(&self, import_pins: bool) -> Result<Rootlist> {
         let mut uris = Vec::new();
         let mut editable = std::collections::BTreeSet::new();
         for contents in crate::session_reads::rootlist(&self.session).await? {
             editable.extend(editable_uris(&contents));
             uris.extend(contents.items.into_iter().filter_map(|item| item.uri));
         }
+        let pins = if import_pins {
+            Some(
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    crate::session_reads::library_pins(&self.session),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(|_| "Spotify pins unavailable".to_string()),
+                    Err(_) => Err("Spotify pins timed out".into()),
+                },
+            )
+        } else {
+            None
+        };
         Ok(Rootlist {
             entries: parse_rootlist(&uris),
             editable,
+            pins,
         })
     }
 
@@ -1752,6 +1768,7 @@ fn local_track(item: &AudioItem) -> LocalTrack {
 /// the playlists in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rootlist {
+    pub pins: Option<Result<Vec<String>, String>>,
     /// The rows in Spotify's order, folder markers included.
     pub entries: Vec<RootlistEntry>,
     /// Playlists the account may add songs to, by URI, as Spotify's own

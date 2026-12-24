@@ -362,6 +362,25 @@ fn hidden_item(
     }
 }
 
+pub async fn library_pins(session: &Session) -> anyhow::Result<Vec<String>> {
+    let mut pages = crate::library_pins::Pages::default();
+    loop {
+        let body = pages.request(&session.username())?;
+        let bytes = session
+            .spclient()
+            .request(
+                &reqwest::Method::POST,
+                "/collection/v2/paging",
+                Some(collection_headers()),
+                Some(&body),
+            )
+            .await?;
+        if pages.absorb(&bytes)? {
+            return Ok(pages.finish());
+        }
+    }
+}
+
 fn collection_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     let value =
